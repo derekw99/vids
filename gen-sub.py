@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""Dub a video with a male TTS reading of a transcript, and mux subtitles.
+
+Usage:
+    python3 gen-sub.py infile.mp4 infile_trans.txt
+    python3 gen-sub.py infile.mp4 infile_trans-en.txt
+
+Writes infile-sub.mp4 or infile-sub-en.mp4, plus a matching .srt.
+
+Works with Chinese or English transcripts. When a keyword is written as
+"English (中文)", the voice reads the English and the subtitle keeps both.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import transcript as tr
+
+SAMPLE_RATE = 22050
+EN_VOICE = "Eddy (English (US))"
+ZH_VOICE = "Eddy (Chinese (China mainland))"
+
+# "seal script (篆书)" — drop the Chinese for TTS.
+ZH_PAREN_RE = re.compile(r"\s*[\(（][\u4e00-\u9fff·•、\s]{1,40}[\)）]")
+# "篆书 (seal script)" — drop the English for Chinese TTS.
+EN_PAREN_RE = re.compile(
+    r"([\u4e00-\u9fff]{1,20})\s*[\(（][A-Za-z][^\)）]{0,60}[\)）]"
+)
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def probe_duration(path: Path) -> float:
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        tr.die(f"ffprobe failed on {path}:\n{result.stderr}")
+    try:
+        return float(result.stdout.strip())
+    except ValueError:
+        tr.die(f"Could not read duration of {path}")
+
+
+def looks_english(path: Path, cues: list[tr.Cue]) -> bool:
+    if tr.is_english_transcript_name(path):
+        return True
+    cjk = 0
+    latin = 0
+    for cue in cues:
+        cjk += len(CJK_RE.findall(cue.text))
+        latin += len(re.findall(r"[A-Za-z]", cue.text))
+    if cjk == 0 and latin == 0:
+        return tr.is_english_transcript_name(path)
+    return latin >= cjk
+
+
+def subtitle_and_tts_text(text: str, english: bool, keywords: list[str], kw_en: dict[str, str]) -> tuple[str, str]:
+    """Return (subtitle_text, tts_text)."""
+    sub = text.strip()
+    if english:
+        # Ensure keywords still present as "English (中文)" if the transcript
+        # already used that form; TTS drops the Chinese parenthetical.
+        tts = ZH_PAREN_RE.sub("", sub)
+        tts = re.sub(r"[ \t]{2,}", " ", tts).strip()
+        return sub, tts
+
+    # Chinese: optionally annotate keywords in the subtitle with English.
+    if keywords:
+        annotated = sub
+
+        def annot_repl(match: re.Match[str]) -> str:
+            zh = match.group(0)
+            en = kw_en.get(tr.convert_script(zh, "simplified"), "")
+            if not en or f"({en})" in match.string:
+                return zh
+            return f"{zh} ({en})"
+
+        variants = sorted(
+            {w for word in keywords for w in (word, tr.convert_script(word, "simplified")) if w},
+            key=len,
+            reverse=True,
+        )
+        if variants:
+            pattern = "|".join(re.escape(v) for v in variants)
+            annotated = re.sub(pattern, annot_repl, sub)
+            annotated = re.sub(r"\)([\u4e00-\u9fff])", r") \1", annotated)
+        sub = annotated
+    tts = EN_PAREN_RE.sub(r"\1", sub)
+    tts = re.sub(r"[ \t]{2,}", " ", tts).strip()
+    return sub, tts
+
+
+def make_silence(path: Path, seconds: float) -> None:
+    seconds = max(0.01, seconds)
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"anullsrc=r={SAMPLE_RATE}:cl=mono",
+            "-t",
+            f"{seconds:.4f}",
+            "-c:a",
+            "pcm_s16le",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        tr.die(f"ffmpeg silence failed:\n{result.stderr}")
+
+
+def tts_to_wav(text: str, voice: str, wav_path: Path) -> None:
+    if not text.strip():
+        make_silence(wav_path, 0.15)
+        return
+    aiff_path = wav_path.with_suffix(".aiff")
+    cmd = ["say", "-v", voice, "-o", str(aiff_path), text]
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=90
+        )
+    except subprocess.TimeoutExpired:
+        print(f"  warning: say timed out on {text[:40]!r}; using silence", file=sys.stderr)
+        make_silence(wav_path, 0.4)
+        return
+    if result.returncode != 0 or not aiff_path.exists():
+        print(
+            f"  warning: say failed ({result.stderr.strip() or result.returncode}); using silence",
+            file=sys.stderr,
+        )
+        make_silence(wav_path, 0.4)
+        return
+    conv = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(aiff_path),
+            "-ar",
+            str(SAMPLE_RATE),
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(wav_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    aiff_path.unlink(missing_ok=True)
+    if conv.returncode != 0:
+        tr.die(f"ffmpeg could not convert TTS audio:\n{conv.stderr}")
+
+
+def fit_wav(src: Path, dst: Path, max_seconds: float) -> None:
+    """Speed up audio with atempo so it fits in max_seconds, if needed."""
+    dur = probe_duration(src)
+    if dur <= 0:
+        shutil.copyfile(src, dst)
+        return
+    if dur <= max_seconds + 0.04 or max_seconds <= 0.05:
+        shutil.copyfile(src, dst)
+        return
+    ratio = dur / max(max_seconds, 0.05)
+    # atempo accepts 0.5–2.0; chain filters for larger speedups.
+    tempos: list[float] = []
+    remaining = ratio
+    while remaining > 2.0 + 1e-6:
+        tempos.append(2.0)
+        remaining /= 2.0
+    tempos.append(max(remaining, 1.01))
+    filt = ",".join(f"atempo={t:.4f}" for t in tempos)
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(src),
+            "-filter:a",
+            filt,
+            "-c:a",
+            "pcm_s16le",
+            str(dst),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        print(f"  warning: atempo failed; using unstretched clip", file=sys.stderr)
+        shutil.copyfile(src, dst)
+
+
+def concat_wavs(paths: list[Path], outfile: Path) -> None:
+    list_path = outfile.with_suffix(".concat.txt")
+    lines = []
+    for p in paths:
+        escaped = str(p).replace("'", r"'\''")
+        lines.append(f"file '{escaped}'")
+    list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(list_path),
+            "-c",
+            "copy",
+            str(outfile),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        tr.die(f"ffmpeg concat failed:\n{result.stderr}")
+
+
+def write_srt(cues_sub: list[tuple[float, float, str]], path: Path) -> None:
+    blocks: list[str] = []
+    for i, (start, end, text) in enumerate(cues_sub, start=1):
+        if end <= start:
+            end = start + 0.5
+        blocks.append(
+            f"{i}\n{tr.format_timestamp_ms(start)} --> {tr.format_timestamp_ms(end)}\n{text}\n"
+        )
+    path.write_text("\n".join(blocks) + "\n", encoding="utf-8")
+
+
+def mux_video(
+    video: Path,
+    audio: Path,
+    srt: Path,
+    outfile: Path,
+    duration: float,
+    english: bool,
+) -> None:
+    lang = "eng" if english else "chi"
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(video),
+            "-i",
+            str(audio),
+            "-i",
+            str(srt),
+            "-t",
+            f"{duration:.4f}",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-c:s",
+            "mov_text",
+            "-metadata:s:s:0",
+            f"language={lang}",
+            str(outfile),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        tr.die(f"ffmpeg mux failed:\n{result.stderr}")
+
+
+def load_keyword_map(md_path: Path | None) -> tuple[list[str], dict[str, str]]:
+    # Import via file path because the module name contains a hyphen.
+    here = Path(__file__).resolve().parent
+    spec = importlib.util.spec_from_file_location(
+        "trans_to_eng", here / "trans-to-eng.py"
+    )
+    if spec is None or spec.loader is None:
+        return [], {}
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    keywords: list[str] = []
+    kw_en: dict[str, str] = dict(mod.KEYWORD_EN)
+    if md_path and md_path.exists():
+        hints = tr.parse_hints(md_path)
+        keywords = list(hints.keywords)
+        for word in keywords:
+            simple = tr.convert_script(word, "simplified")
+            kw_en[simple] = mod.translate_keyword(word, kw_en)
+    return keywords, kw_en
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generate infile-sub.mp4 / infile-sub-en.mp4 with TTS audio and subtitles."
+    )
+    parser.add_argument("video", type=Path, help="Input video (e.g. infile.mp4)")
+    parser.add_argument(
+        "transcript",
+        type=Path,
+        help="Timestamped transcript (infile_trans.txt or infile_trans-en.txt)",
+    )
+    parser.add_argument(
+        "--md",
+        type=Path,
+        default=None,
+        help="Sidecar markdown with Keywords (default: infile.md)",
+    )
+    parser.add_argument(
+        "--voice",
+        default=None,
+        help="macOS 'say' voice name (default: Eddy, language-matched)",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Output mp4 path",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+    video = args.video.expanduser().resolve()
+    transcript_path = args.transcript.expanduser().resolve()
+    if not video.is_file():
+        tr.die(f"Video not found: {video}")
+    if not transcript_path.is_file():
+        tr.die(f"Transcript not found: {transcript_path}")
+    tr.which_or_die("ffmpeg", "Install it with: brew install ffmpeg")
+    tr.which_or_die("ffprobe", "Install it with: brew install ffmpeg")
+    tr.which_or_die("say", "macOS say is required for TTS")
+
+    cues = tr.parse_cues(transcript_path.read_text(encoding="utf-8"))
+    if not cues:
+        tr.die(f"No timestamped cues in {transcript_path}")
+
+    english = looks_english(transcript_path, cues)
+    outfile = (
+        args.output.expanduser().resolve()
+        if args.output
+        else video.with_name(video.stem + ("-sub-en" if english else "-sub") + video.suffix)
+    )
+    srt_path = outfile.with_suffix(".srt")
+    voice = args.voice or (EN_VOICE if english else ZH_VOICE)
+    video_dur = probe_duration(video)
+    md_path = (
+        args.md.expanduser().resolve()
+        if args.md
+        else tr.find_sidecar_md(video, transcript_path)
+    )
+    keywords, kw_en = load_keyword_map(md_path)
+
+    print(
+        f"{'English' if english else 'Chinese'} mode, voice={voice!r}",
+        file=sys.stderr,
+    )
+    if md_path:
+        print(f"Keywords from {md_path}: {', '.join(keywords) or '(none)'}", file=sys.stderr)
+
+    prepared: list[tuple[float, str, str]] = []
+    for cue in cues:
+        sub, tts = subtitle_and_tts_text(cue.text, english, keywords, kw_en)
+        if sub:
+            prepared.append((cue.start, sub, tts))
+    if not prepared:
+        tr.die("Transcript has no spoken text")
+
+    with tempfile.TemporaryDirectory(prefix="gen-sub-") as tmp:
+        tmp_path = Path(tmp)
+        pieces: list[Path] = []
+        srt_cues: list[tuple[float, float, str]] = []
+        cursor = 0.0
+        n = len(prepared)
+        for i, (start, sub, tts) in enumerate(prepared):
+            next_start = prepared[i + 1][0] if i + 1 < n else video_dur
+            slot = max(0.2, next_start - start)
+            if start > cursor + 0.01:
+                sil = tmp_path / f"sil_{i:04d}.wav"
+                make_silence(sil, start - cursor)
+                pieces.append(sil)
+                cursor = start
+            elif start < cursor - 0.01:
+                # Previous clip ran long; start as soon as we can.
+                start = cursor
+
+            print(f"  TTS {i + 1}/{n} @ {tr.format_timestamp(start)}", file=sys.stderr)
+            raw_wav = tmp_path / f"raw_{i:04d}.wav"
+            fit = tmp_path / f"cue_{i:04d}.wav"
+            tts_to_wav(tts, voice, raw_wav)
+            available = max(0.2, next_start - start)
+            fit_wav(raw_wav, fit, available)
+            dur = probe_duration(fit)
+            pieces.append(fit)
+            srt_cues.append((start, max(next_start, start + 0.4), sub))
+            cursor = start + dur
+
+        if cursor < video_dur - 0.01:
+            tail = tmp_path / "tail.wav"
+            make_silence(tail, video_dur - cursor)
+            pieces.append(tail)
+
+        mixed = tmp_path / "dub.wav"
+        concat_wavs(pieces, mixed)
+        # Pad/trim to the video duration.
+        aligned = tmp_path / "dub_aligned.wav"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(mixed),
+                "-t",
+                f"{video_dur:.4f}",
+                "-af",
+                f"apad=whole_dur={video_dur:.4f}",
+                "-c:a",
+                "pcm_s16le",
+                str(aligned),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        write_srt(srt_cues, srt_path)
+        print(f"Wrote {srt_path}")
+        mux_video(video, aligned, srt_path, outfile, video_dur, english)
+
+    print(f"Wrote {outfile}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

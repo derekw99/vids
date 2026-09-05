@@ -1,0 +1,10 @@
+create transcript.py to extract the transcript of the video in infile.mp4 (as the first argument). Output the transcript to infile_trans.txt
+
+Excellent.  I add a file named infile.md which contains some basic information. You can use it to help improving the transcription (for example, language is "Simplified Chinese", so the transcript should use simplified Chinese characters).  Also use the topic and common words and keywords to help guiding the choice of words if ambiguous.
+
+Next create trans-to-eng.py that take infile-trans.txt as input (argument 1) and output infill-trans-en.txt by translating it into English, but keep the transcription format (timing etc).
+If a word is in keyword list, keep the original Chinese word together with the English.  It can be shown in subtitle.
+
+Next create another gen-sub.py that take two arguments: infile.mp4, infile-trans.txt (or infile-trans-en.txt), generate a new video infile-sub.mp4 or infile-sub-en.mp4 with infile.mp4 audio track replaced by the generated male voice reading the transcript.  Also generate the subtitle.  Note that when coming to keywords with English translation, voice read the English but subtitle should show both English and Chinese of that keyword.
+
+gen-sub.py should work with Chinese or English output.

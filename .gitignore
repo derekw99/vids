@@ -1,0 +1,15 @@
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.log
+*.info
+*.dat
+*.jpg
+*.jpeg
+*.png
+*.mp4
+archive/
+temp/
+*.mae
