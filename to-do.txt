@@ -13,3 +13,5 @@ Change gen-sub.py as: always add subtitle (texts at the bottom of screen); if -v
 
 Back to transcript.py: the starting point of the transcript is incorrect.  Should not be 00:00:00.  Should use the actual time in the video.
 Also the Chinese transcripting errors are quite numerous, is there any way to use AI or use the topic or keywords or common words as specified in the .md file to help improve the transcription?
+
+- condense to a new video with selected scene, paintings at the end, 4x speed for painting action, and created a 1 min video
