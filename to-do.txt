@@ -8,3 +8,8 @@ If a word is in keyword list, keep the original Chinese word together with the E
 Next create another gen-sub.py that take two arguments: infile.mp4, infile-trans.txt (or infile-trans-en.txt), generate a new video infile-sub.mp4 or infile-sub-en.mp4 with infile.mp4 audio track replaced by the generated male voice reading the transcript.  Also generate the subtitle.  Note that when coming to keywords with English translation, voice read the English but subtitle should show both English and Chinese of that keyword.
 
 gen-sub.py should work with Chinese or English output.
+
+Change gen-sub.py as: always add subtitle (texts at the bottom of screen); if -v (in command line), then generate and replace voice, and add _ch (Chinese) or _en (English) to the file name (thus file name would be infile-sub_ch or infile-sub_en if there is -v; otherwise infile-sub.
+
+Back to transcript.py: the starting point of the transcript is incorrect.  Should not be 00:00:00.  Should use the actual time in the video.
+Also the Chinese transcripting errors are quite numerous, is there any way to use AI or use the topic or keywords or common words as specified in the .md file to help improve the transcription?

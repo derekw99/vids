@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Dub a video with a male TTS reading of a transcript, and mux subtitles.
+"""Burn transcript subtitles into a video; optionally replace the audio with TTS.
 
 Usage:
     python3 gen-sub.py infile.mp4 infile_trans.txt
-    python3 gen-sub.py infile.mp4 infile_trans-en.txt
+    python3 gen-sub.py -v infile.mp4 infile_trans.txt
+    python3 gen-sub.py -v infile.mp4 infile_trans-en.txt
 
-Writes infile-sub.mp4 or infile-sub-en.mp4, plus a matching .srt.
+Always writes a video with subtitles at the bottom of the frame:
+    infile-sub.mp4
 
-Works with Chinese or English transcripts. When a keyword is written as
-"English (中文)", the voice reads the English and the subtitle keeps both.
+With -v, also generates a male TTS track and replaces the original audio:
+    infile-sub_ch.mp4   (Chinese transcript)
+    infile-sub_en.mp4   (English transcript)
+
+When a keyword is written as "English (中文)", the voice (if -v) reads the
+English and the subtitle keeps both.
 """
 
 from __future__ import annotations
@@ -265,53 +271,116 @@ def write_srt(cues_sub: list[tuple[float, float, str]], path: Path) -> None:
     path.write_text("\n".join(blocks) + "\n", encoding="utf-8")
 
 
-def mux_video(
+def escape_subtitles_path(path: Path) -> str:
+    """Escape a path for ffmpeg's subtitles= filter."""
+    text = str(path)
+    text = text.replace("\\", "\\\\")
+    text = text.replace(":", r"\:")
+    text = text.replace("'", r"\'")
+    return text
+
+
+def subtitle_force_style() -> str:
+    # Alignment 2 = bottom-center. PingFang SC covers simplified Chinese on macOS.
+    return (
+        "Alignment=2,FontName=PingFang SC,FontSize=22,Bold=0,"
+        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H80000000,"
+        "BorderStyle=1,Outline=2,Shadow=0,MarginV=40,MarginL=40,MarginR=40"
+    )
+
+
+def output_video_path(
+    video: Path, replace_voice: bool, english: bool, override: Path | None
+) -> Path:
+    if override is not None:
+        return override.expanduser().resolve()
+    if replace_voice:
+        tag = "_en" if english else "_ch"
+        return video.with_name(f"{video.stem}-sub{tag}{video.suffix}")
+    return video.with_name(f"{video.stem}-sub{video.suffix}")
+
+
+def render_video(
     video: Path,
-    audio: Path,
     srt: Path,
     outfile: Path,
     duration: float,
-    english: bool,
+    audio: Path | None,
 ) -> None:
-    lang = "eng" if english else "chi"
-    result = subprocess.run(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            str(video),
-            "-i",
-            str(audio),
-            "-i",
-            str(srt),
-            "-t",
-            f"{duration:.4f}",
+    """Re-encode video with burned-in bottom subtitles; optional replacement audio."""
+    vf = (
+        f"subtitles='{escape_subtitles_path(srt)}'"
+        f":force_style='{subtitle_force_style()}'"
+    )
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(video),
+    ]
+    if audio is not None:
+        cmd += ["-i", str(audio)]
+    cmd += [
+        "-t",
+        f"{duration:.4f}",
+        "-vf",
+        vf,
+        "-c:v",
+        "libx264",
+        "-crf",
+        "18",
+        "-preset",
+        "fast",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+    if audio is not None:
+        cmd += [
             "-map",
             "0:v:0",
             "-map",
             "1:a:0",
-            "-map",
-            "2:0",
-            "-c:v",
-            "copy",
             "-c:a",
             "aac",
             "-b:a",
             "128k",
-            "-c:s",
-            "mov_text",
-            "-metadata:s:s:0",
-            f"language={lang}",
-            str(outfile),
-        ],
-        capture_output=True,
-        text=True,
-    )
+        ]
+    else:
+        probe = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+                str(video),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if "audio" in (probe.stdout or ""):
+            cmd += ["-c:a", "copy"]
+        else:
+            cmd += ["-an"]
+    cmd.append(str(outfile))
+    result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        tr.die(f"ffmpeg mux failed:\n{result.stderr}")
+        # Retry without a named font if libass cannot find PingFang SC.
+        vf_plain = (
+            f"subtitles='{escape_subtitles_path(srt)}'"
+            ":force_style='Alignment=2,FontSize=22,Outline=2,Shadow=0,MarginV=40'"
+        )
+        cmd[cmd.index("-vf") + 1] = vf_plain
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        tr.die(f"ffmpeg subtitle burn-in failed:\n{result.stderr}")
 
 
 def load_keyword_map(md_path: Path | None) -> tuple[list[str], dict[str, str]]:
@@ -337,13 +406,19 @@ def load_keyword_map(md_path: Path | None) -> tuple[list[str], dict[str, str]]:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate infile-sub.mp4 / infile-sub-en.mp4 with TTS audio and subtitles."
+        description="Burn subtitles into infile-sub.mp4; with -v also replace audio (infile-sub_ch/_en.mp4)."
     )
     parser.add_argument("video", type=Path, help="Input video (e.g. infile.mp4)")
     parser.add_argument(
         "transcript",
         type=Path,
         help="Timestamped transcript (infile_trans.txt or infile_trans-en.txt)",
+    )
+    parser.add_argument(
+        "-v",
+        action="store_true",
+        dest="replace_voice",
+        help="Generate male TTS and replace the original audio track.",
     )
     parser.add_argument(
         "--md",
@@ -354,7 +429,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--voice",
         default=None,
-        help="macOS 'say' voice name (default: Eddy, language-matched)",
+        help="macOS 'say' voice name (default: Eddy, language-matched). Only used with -v.",
     )
     parser.add_argument(
         "-o",
@@ -376,20 +451,16 @@ def main(argv: list[str] | None = None) -> int:
         tr.die(f"Transcript not found: {transcript_path}")
     tr.which_or_die("ffmpeg", "Install it with: brew install ffmpeg")
     tr.which_or_die("ffprobe", "Install it with: brew install ffmpeg")
-    tr.which_or_die("say", "macOS say is required for TTS")
+    if args.replace_voice:
+        tr.which_or_die("say", "macOS say is required for TTS (-v)")
 
     cues = tr.parse_cues(transcript_path.read_text(encoding="utf-8"))
     if not cues:
         tr.die(f"No timestamped cues in {transcript_path}")
 
     english = looks_english(transcript_path, cues)
-    outfile = (
-        args.output.expanduser().resolve()
-        if args.output
-        else video.with_name(video.stem + ("-sub-en" if english else "-sub") + video.suffix)
-    )
+    outfile = output_video_path(video, args.replace_voice, english, args.output)
     srt_path = outfile.with_suffix(".srt")
-    voice = args.voice or (EN_VOICE if english else ZH_VOICE)
     video_dur = probe_duration(video)
     md_path = (
         args.md.expanduser().resolve()
@@ -398,10 +469,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     keywords, kw_en = load_keyword_map(md_path)
 
-    print(
-        f"{'English' if english else 'Chinese'} mode, voice={voice!r}",
-        file=sys.stderr,
-    )
+    mode = "English" if english else "Chinese"
+    extra = f", replacing audio with TTS" if args.replace_voice else ", original audio"
+    print(f"{mode} subtitles{extra}", file=sys.stderr)
     if md_path:
         print(f"Keywords from {md_path}: {', '.join(keywords) or '(none)'}", file=sys.stderr)
 
@@ -413,69 +483,74 @@ def main(argv: list[str] | None = None) -> int:
     if not prepared:
         tr.die("Transcript has no spoken text")
 
+    n = len(prepared)
+    srt_cues: list[tuple[float, float, str]] = []
+    for i, (start, sub, _tts) in enumerate(prepared):
+        next_start = prepared[i + 1][0] if i + 1 < n else video_dur
+        srt_cues.append((start, max(next_start, start + 0.4), sub))
+    write_srt(srt_cues, srt_path)
+    print(f"Wrote {srt_path}")
+
+    aligned: Path | None = None
     with tempfile.TemporaryDirectory(prefix="gen-sub-") as tmp:
         tmp_path = Path(tmp)
-        pieces: list[Path] = []
-        srt_cues: list[tuple[float, float, str]] = []
-        cursor = 0.0
-        n = len(prepared)
-        for i, (start, sub, tts) in enumerate(prepared):
-            next_start = prepared[i + 1][0] if i + 1 < n else video_dur
-            slot = max(0.2, next_start - start)
-            if start > cursor + 0.01:
-                sil = tmp_path / f"sil_{i:04d}.wav"
-                make_silence(sil, start - cursor)
-                pieces.append(sil)
-                cursor = start
-            elif start < cursor - 0.01:
-                # Previous clip ran long; start as soon as we can.
-                start = cursor
+        if args.replace_voice:
+            voice = args.voice or (EN_VOICE if english else ZH_VOICE)
+            print(f"  TTS voice={voice!r}", file=sys.stderr)
+            pieces: list[Path] = []
+            cursor = 0.0
+            for i, (start, _sub, tts) in enumerate(prepared):
+                next_start = prepared[i + 1][0] if i + 1 < n else video_dur
+                if start > cursor + 0.01:
+                    sil = tmp_path / f"sil_{i:04d}.wav"
+                    make_silence(sil, start - cursor)
+                    pieces.append(sil)
+                    cursor = start
+                elif start < cursor - 0.01:
+                    start = cursor
 
-            print(f"  TTS {i + 1}/{n} @ {tr.format_timestamp(start)}", file=sys.stderr)
-            raw_wav = tmp_path / f"raw_{i:04d}.wav"
-            fit = tmp_path / f"cue_{i:04d}.wav"
-            tts_to_wav(tts, voice, raw_wav)
-            available = max(0.2, next_start - start)
-            fit_wav(raw_wav, fit, available)
-            dur = probe_duration(fit)
-            pieces.append(fit)
-            srt_cues.append((start, max(next_start, start + 0.4), sub))
-            cursor = start + dur
+                print(f"  TTS {i + 1}/{n} @ {tr.format_timestamp(start)}", file=sys.stderr)
+                raw_wav = tmp_path / f"raw_{i:04d}.wav"
+                fit = tmp_path / f"cue_{i:04d}.wav"
+                tts_to_wav(tts, voice, raw_wav)
+                available = max(0.2, next_start - start)
+                fit_wav(raw_wav, fit, available)
+                dur = probe_duration(fit)
+                pieces.append(fit)
+                cursor = start + dur
 
-        if cursor < video_dur - 0.01:
-            tail = tmp_path / "tail.wav"
-            make_silence(tail, video_dur - cursor)
-            pieces.append(tail)
+            if cursor < video_dur - 0.01:
+                tail = tmp_path / "tail.wav"
+                make_silence(tail, video_dur - cursor)
+                pieces.append(tail)
 
-        mixed = tmp_path / "dub.wav"
-        concat_wavs(pieces, mixed)
-        # Pad/trim to the video duration.
-        aligned = tmp_path / "dub_aligned.wav"
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-i",
-                str(mixed),
-                "-t",
-                f"{video_dur:.4f}",
-                "-af",
-                f"apad=whole_dur={video_dur:.4f}",
-                "-c:a",
-                "pcm_s16le",
-                str(aligned),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+            mixed = tmp_path / "dub.wav"
+            concat_wavs(pieces, mixed)
+            aligned = tmp_path / "dub_aligned.wav"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(mixed),
+                    "-t",
+                    f"{video_dur:.4f}",
+                    "-af",
+                    f"apad=whole_dur={video_dur:.4f}",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(aligned),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
 
-        write_srt(srt_cues, srt_path)
-        print(f"Wrote {srt_path}")
-        mux_video(video, aligned, srt_path, outfile, video_dur, english)
+        print("Burning subtitles into video ...", file=sys.stderr)
+        render_video(video, srt_path, outfile, video_dur, aligned)
 
     print(f"Wrote {outfile}")
     return 0

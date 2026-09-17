@@ -283,29 +283,54 @@ def load_hints(infile: Path, md_arg: Path | None) -> TranscriptHints | None:
     return hints
 
 
+def topic_extra_terms(hints: TranscriptHints) -> list[str]:
+    """Domain words implied by the .md topic, used for correction and prompting."""
+    blob = " ".join(
+        x for x in (hints.topic, *hints.keywords, *hints.common_words) if x
+    )
+    extra: list[str] = []
+    if any(k in blob for k in ("中国画", "山水", "书法", "Chinese Painting", "篆书", "笔")):
+        extra = [
+            "小篆",
+            "大篆",
+            "隶书",
+            "行书",
+            "楷书",
+            "草书",
+            "笔画",
+            "笔划",
+            "笔法",
+            "起笔",
+            "落笔",
+            "收笔",
+            "行笔",
+            "用笔",
+            "笔墨",
+        ]
+    return extra
+
+
 def build_initial_prompt(hints: TranscriptHints | None) -> str | None:
     """Build a Whisper previous-text prompt that looks like domain speech."""
     if hints is None:
         return None
     chunks: list[str] = []
     if hints.script == "simplified":
-        chunks.append("以下是简体中文。")
+        chunks.append("以下是普通话简体中文。")
     elif hints.script == "traditional":
-        chunks.append("以下是繁體中文。")
+        chunks.append("以下是國語繁體中文。")
     if hints.topic:
         topic = hints.topic.strip()
-        if topic and topic[-1] not in "。！？.!?":
-            topic += "。"
-        chunks.append(topic)
-    if hints.common_words:
-        chunks.append("，".join(hints.common_words) + "。")
+        chunks.append(f"这一课讲{topic}。")
+    words = list(dict.fromkeys([*hints.common_words, *topic_extra_terms(hints)]))
+    if words:
+        chunks.append("常说" + "、".join(words) + "。")
     if hints.keywords:
-        chunks.append("，".join(hints.keywords) + "。")
+        chunks.append("专有名词：" + "、".join(hints.keywords) + "。")
     prompt = "".join(chunks).strip()
     if not prompt:
         return None
     if len(prompt) > PROMPT_CHAR_LIMIT:
-        # Keep the end (keywords) which disambiguates names.
         prompt = prompt[-PROMPT_CHAR_LIMIT:]
     return prompt
 
@@ -324,6 +349,149 @@ def convert_script(text: str, script: str | None) -> str:
         return text
     target = "zh-cn" if script == "simplified" else "zh-tw"
     return zhconv.convert(text, target)
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(cur[-1] + 1, prev[j] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _pinyin_join(text: str) -> str | None:
+    try:
+        from pypinyin import Style, lazy_pinyin
+    except ImportError:
+        return None
+    return "".join(lazy_pinyin(text, style=Style.TONE3))
+
+
+def apply_pinyin_glossary(text: str, terms: list[str]) -> str:
+    """Replace same-length spans whose pinyin is the glossary term (or 1–2 off).
+
+    Catches ASR homophones: 撞输/状书 -> 篆书, 比化 -> 笔画, 用比 -> 用笔.
+    """
+    glossary = [t for t in dict.fromkeys(terms) if len(t) >= 2]
+    if not glossary or not text:
+        return text
+    py_term = {t: _pinyin_join(t) for t in glossary}
+    if not any(py_term.values()):
+        return text
+    glossary.sort(key=len, reverse=True)
+
+    def max_dist(term: str) -> int:
+        # 2-char: dist 1 (撞输~篆书) but not 2 (对比≠落笔).
+        return 1 if len(term) <= 2 else 2
+
+    def fix_body(body: str) -> str:
+        chars = list(body)
+        used = [False] * len(chars)
+        for term in glossary:
+            target_py = py_term.get(term)
+            if not target_py:
+                continue
+            n = len(term)
+            i = 0
+            while i <= len(chars) - n:
+                if any(used[i : i + n]):
+                    i += 1
+                    continue
+                window = "".join(chars[i : i + n])
+                if window == term:
+                    for j in range(n):
+                        used[i + j] = True
+                    i += n
+                    continue
+                win_py = _pinyin_join(window)
+                if not win_py:
+                    i += 1
+                    continue
+                if _levenshtein(win_py, target_py) <= max_dist(term):
+                    chars[i : i + n] = list(term)
+                    for j in range(n):
+                        used[i + j] = True
+                    i += n
+                    continue
+                i += 1
+        return "".join(chars)
+
+    out_lines: list[str] = []
+    for line in text.split("\n"):
+        prefix = ""
+        body = line
+        if line.startswith("[") and "]" in line:
+            cut = line.index("]") + 1
+            prefix = line[:cut]
+            body = line[cut:]
+            if body.startswith(" "):
+                prefix += " "
+                body = body[1:]
+        out_lines.append(prefix + fix_body(body))
+    return "\n".join(out_lines)
+
+
+def apply_char_confusions(text: str, terms: list[str]) -> str:
+    """Map common ASR character swaps using glossary items (笔/比, 字/日)."""
+    if not text:
+        return text
+    replacements: list[tuple[str, str]] = []
+    term_set = set(terms)
+    for term in terms:
+        if "笔" in term and len(term) >= 2:
+            wrong = term.replace("笔", "比")
+            if wrong != term:
+                replacements.append((wrong, term))
+        if "书" in term and len(term) >= 2:
+            for ch in "输术述舒熟树":
+                wrong = term.replace("书", ch)
+                if wrong != term:
+                    replacements.append((wrong, term))
+    if "字" in term_set:
+        replacements.extend(
+            [
+                ("这几个日", "这几个字"),
+                ("写几个日", "写几个字"),
+                ("几个日", "几个字"),
+                ("这些日", "这些字"),
+                ("这个日", "这个字"),
+                ("的日的", "的字的"),
+                ("日的结构", "字的结构"),
+                ("日开始", "字开始"),
+            ]
+        )
+    # Longest first so 这几个日 wins over 几个日.
+    replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
+    out_lines: list[str] = []
+    for line in text.split("\n"):
+        if line.startswith("[") and "]" in line:
+            cut = line.index("]") + 1
+            prefix, body = line[:cut], line[cut:]
+            if body.startswith(" "):
+                prefix += " "
+                body = body[1:]
+        else:
+            prefix, body = "", line
+        for wrong, right in replacements:
+            body = body.replace(wrong, right)
+        out_lines.append(prefix + body)
+    return "\n".join(out_lines)
+
+
+def correction_terms(hints: TranscriptHints) -> list[str]:
+    return list(
+        dict.fromkeys(
+            [*hints.keywords, *hints.common_words, *topic_extra_terms(hints)]
+        )
+    )
 
 
 def apply_glossary(text: str, terms: list[str]) -> str:
@@ -391,9 +559,136 @@ def apply_glossary(text: str, terms: list[str]) -> str:
 def polish_transcript(text: str, hints: TranscriptHints | None) -> str:
     if not text or hints is None:
         return text
+    terms = correction_terms(hints)
     text = convert_script(text, hints.script)
-    text = apply_glossary(text, hints.glossary_terms())
+    text = apply_char_confusions(text, terms)
+    text = apply_glossary(text, terms)
+    text = apply_pinyin_glossary(text, terms)
     return text
+
+
+def leading_silence_seconds(path: Path, inspect_s: float = 180.0) -> float:
+    """Return duration of digital/near-silence at the start of the media, else 0."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return 0.0
+    result = run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-t",
+            str(inspect_s),
+            "-i",
+            str(path),
+            "-af",
+            "silencedetect=noise=-32dB:d=0.35",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    log = result.stderr or ""
+    starts: list[float] = []
+    ends: list[float] = []
+    for line in log.splitlines():
+        if "silence_start:" in line:
+            try:
+                starts.append(float(line.split("silence_start:")[1].split()[0]))
+            except ValueError:
+                continue
+        if "silence_end:" in line:
+            try:
+                raw = line.split("silence_end:")[1]
+                ends.append(float(raw.split("|")[0].strip()))
+            except ValueError:
+                continue
+    if starts and starts[0] <= 0.5 and ends:
+        return max(0.0, ends[0])
+    return 0.0
+
+
+def ai_correct_transcript(text: str, hints: TranscriptHints | None) -> str:
+    """Optional LLM pass (XAI_API_KEY) to fix remaining Chinese ASR errors."""
+    key = os.environ.get("XAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    if not key or not text.strip():
+        if not key:
+            print(
+                "  --ai skipped: set XAI_API_KEY to enable Grok correction",
+                file=sys.stderr,
+            )
+        return text
+    base = (
+        "https://api.x.ai/v1"
+        if os.environ.get("XAI_API_KEY")
+        else "https://api.openai.com/v1"
+    )
+    model = "grok-4.5" if "x.ai" in base else "gpt-4o-mini"
+    vocab: list[str] = []
+    if hints:
+        vocab = correction_terms(hints)
+        if hints.topic:
+            vocab.insert(0, hints.topic)
+    system = (
+        "You correct Simplified Chinese speech-to-text from a lecture. "
+        "Keep every [HH:MM:SS] timestamp exactly. Do not add, drop, merge, or "
+        "reorder lines. Do not translate. Fix homophones and likely ASR errors. "
+        "Prefer these domain words when the audio could match them: "
+        + "、".join(vocab)
+        + "。"
+        if vocab
+        else "You correct Simplified Chinese ASR. Keep timestamps. Do not translate."
+    )
+    lines = text.splitlines()
+    out: list[str] = []
+    batch_size = 25
+    import json as _json
+    import urllib.request as _req
+
+    for i in range(0, len(lines), batch_size):
+        batch = lines[i : i + batch_size]
+        payload = _json.dumps(
+            {
+                "model": model,
+                "temperature": 0,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {
+                        "role": "user",
+                        "content": "Correct this transcript. Return only the lines:\n"
+                        + "\n".join(batch),
+                    },
+                ],
+            }
+        ).encode("utf-8")
+        request = _req.Request(
+            f"{base}/chat/completions",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        print(
+            f"  AI correcting lines {i + 1}–{i + len(batch)}/{len(lines)}",
+            file=sys.stderr,
+        )
+        try:
+            with _req.urlopen(request, timeout=90) as resp:
+                data = _json.loads(resp.read().decode("utf-8"))
+            content = data["choices"][0]["message"]["content"].strip()
+            fixed = [ln.rstrip() for ln in content.splitlines() if ln.strip()]
+            if len(fixed) == len(batch):
+                out.extend(fixed)
+            else:
+                print("  warning: AI line count mismatch; keeping original batch", file=sys.stderr)
+                out.extend(batch)
+        except Exception as exc:
+            print(f"  warning: AI correction failed ({exc}); keeping original", file=sys.stderr)
+            out.extend(batch)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
 def ffprobe_streams(ffprobe: str, infile: Path) -> list[dict]:
@@ -508,7 +803,7 @@ def extract_audio(ffmpeg: str, infile: Path, wav_path: Path) -> None:
 
 
 def format_timestamp(seconds: float) -> str:
-    total = max(0, int(seconds))
+    total = max(0, int(round(seconds)))
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
     return f"{h:02d}:{m:02d}:{s:02d}"
@@ -860,13 +1155,21 @@ def transcribe_whisper_cpp(
         return ""
     duration_s = media_duration_seconds(audio)
     duration_ms = max(1, int(duration_s * 1000))
+    lead_s = leading_silence_seconds(audio)
+    lead_ms = int(lead_s * 1000) if lead_s >= 1.0 else 0
+    if lead_ms:
+        print(
+            f"  skipping {lead_s:.2f}s leading silence; timestamps follow the video clock",
+            file=sys.stderr,
+        )
     if chunk_ms <= 0:
         chunk_ms = duration_ms
     overlap = WHISPER_OVERLAP_MS if chunk_ms < duration_ms else 0
     all_cues: list[Cue] = []
-    offset = 0
+    offset = lead_ms
     chunk_i = 0
-    n_chunks = max(1, (duration_ms + chunk_ms - overlap - 1) // max(chunk_ms - overlap, 1))
+    remain_ms = max(1, duration_ms - offset)
+    n_chunks = max(1, (remain_ms + chunk_ms - overlap - 1) // max(chunk_ms - overlap, 1))
     while offset < duration_ms:
         window = min(chunk_ms, duration_ms - offset)
         chunk_i += 1
@@ -1017,6 +1320,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=WHISPER_CHUNK_MS // 1000,
         help="Transcribe in N-second windows to contain Whisper loops (0 = whole file).",
     )
+    parser.add_argument(
+        "--ai",
+        action="store_true",
+        help="After ASR, ask Grok (XAI_API_KEY) to fix remaining Chinese errors using the .md vocabulary.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1079,6 +1387,9 @@ def main(argv: list[str] | None = None) -> int:
         text = ""
     else:
         text = polish_transcript(text, hints)
+        if args.ai:
+            text = ai_correct_transcript(text, hints)
+            text = polish_transcript(text, hints)
 
     outfile.write_text(text, encoding="utf-8")
     print(f"Wrote {outfile}")
