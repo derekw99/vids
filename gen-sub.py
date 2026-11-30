@@ -15,6 +15,12 @@ With -v, also generates a male TTS track and replaces the original audio:
 
 When a keyword is written as "English (中文)", the voice (if -v) reads the
 English and the subtitle keeps both.
+
+Each subtitle stays up for its own end time ([start --> end] cues) or a
+reading-speed estimate, capped by --max-sub-seconds and the next cue, so it
+does not linger through long silences.
+
+Note: existing output .mp4/.srt files are overwritten without asking.
 """
 
 from __future__ import annotations
@@ -42,6 +48,15 @@ EN_PAREN_RE = re.compile(
     r"([\u4e00-\u9fff]{1,20})\s*[\(（][A-Za-z][^\)）]{0,60}[\)）]"
 )
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+# On-screen time for a subtitle when the transcript has no end time:
+# estimated from reading speed, clamped to [SUB_MIN_S, max_sub_seconds], and
+# never past the next cue. Stops a line lingering through long silent stretches.
+SUB_MIN_S = 1.2
+SUB_MAX_S = 7.0
+CJK_CHARS_PER_S = 4.5
+LATIN_WORDS_PER_S = 2.8
+SUB_PAD_S = 0.6
 
 
 def probe_duration(path: Path) -> float:
@@ -114,6 +129,37 @@ def subtitle_and_tts_text(text: str, english: bool, keywords: list[str], kw_en: 
     tts = EN_PAREN_RE.sub(r"\1", sub)
     tts = re.sub(r"[ \t]{2,}", " ", tts).strip()
     return sub, tts
+
+
+def estimate_display_seconds(text: str) -> float:
+    cjk = len(CJK_RE.findall(text))
+    words = len(re.findall(r"[A-Za-z0-9']+", text))
+    return SUB_PAD_S + cjk / CJK_CHARS_PER_S + words / LATIN_WORDS_PER_S
+
+
+def subtitle_end(
+    start: float,
+    end: float | None,
+    next_start: float,
+    text: str,
+    max_seconds: float = SUB_MAX_S,
+) -> float:
+    """End time for one subtitle cue.
+
+    Uses the transcript's own end time when present ([start --> end] lines),
+    else a reading-speed estimate; clamps to [SUB_MIN_S, max_seconds] and to
+    the next cue's start.
+    """
+    max_seconds = max(SUB_MIN_S, max_seconds)
+    if end is not None and end > start:
+        dur = end - start
+    else:
+        dur = estimate_display_seconds(text)
+    dur = min(max(dur, SUB_MIN_S), max_seconds)
+    out = start + dur
+    if next_start > start:
+        out = min(out, next_start)
+    return max(out, start + 0.4)
 
 
 def make_silence(path: Path, seconds: float) -> None:
@@ -436,7 +482,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--output",
         type=Path,
         default=None,
-        help="Output mp4 path",
+        help="Output mp4 path (an existing file is overwritten)",
+    )
+    parser.add_argument(
+        "--max-sub-seconds",
+        type=float,
+        default=SUB_MAX_S,
+        help=f"Longest time one subtitle stays on screen (default {SUB_MAX_S:g}s).",
     )
     return parser.parse_args(argv)
 
@@ -476,10 +528,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Keywords from {md_path}: {', '.join(keywords) or '(none)'}", file=sys.stderr)
 
     prepared: list[tuple[float, str, str]] = []
+    cue_ends: list[float | None] = []
     for cue in cues:
         sub, tts = subtitle_and_tts_text(cue.text, english, keywords, kw_en)
         if sub:
             prepared.append((cue.start, sub, tts))
+            cue_ends.append(cue.end)
     if not prepared:
         tr.die("Transcript has no spoken text")
 
@@ -487,7 +541,8 @@ def main(argv: list[str] | None = None) -> int:
     srt_cues: list[tuple[float, float, str]] = []
     for i, (start, sub, _tts) in enumerate(prepared):
         next_start = prepared[i + 1][0] if i + 1 < n else video_dur
-        srt_cues.append((start, max(next_start, start + 0.4), sub))
+        end = subtitle_end(start, cue_ends[i], next_start, sub, args.max_sub_seconds)
+        srt_cues.append((start, end, sub))
     write_srt(srt_cues, srt_path)
     print(f"Wrote {srt_path}")
 

@@ -3,13 +3,16 @@
 
 Usage:
     python3 transcript.py infile.mp4
+    python3 transcript.py --asr grok infile.mp4     # Grok Voice Transcribe 2.0
+    python3 transcript.py --asr whisper infile.mp4  # local Whisper
 
 Writes infile_trans.txt next to the input video. Uses an embedded subtitle
-track when one exists; otherwise transcribes the audio with Whisper.
+track when one exists; otherwise transcribes the audio.
 
+Default ASR is Grok Voice Transcribe 2.0 when XAI_API_KEY is set, else Whisper.
 If infile.md sits next to the video, its language, topic, common words, and
-keywords are used to set the language, seed Whisper's prompt, and (for
-Simplified/Traditional Chinese) normalize the script.
+keywords are used as STT keyterms / Whisper prompt, and (for
+Simplified/Traditional Chinese) to normalize the script.
 """
 
 from __future__ import annotations
@@ -22,6 +25,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -46,6 +51,40 @@ WHISPER_MODELS = {
 
 MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{filename}"
 MODEL_CACHE = Path.home() / ".cache" / "whisper-cpp"
+
+GROK_STT_URL = "https://api.x.ai/v1/stt"
+GROK_STT_MODEL = "grok-voice-transcribe-2.0"
+GROK_STT_MAX_KEYTERMS = 100
+GROK_STT_KEYTERM_CHARS = 50
+# Languages that accept format=true (Inverse Text Normalization). zh is transcribed
+# but is not in this formatting table — pass language=zh without format.
+STT_FORMAT_LANGUAGES = {
+    "ar",
+    "cs",
+    "da",
+    "nl",
+    "en",
+    "fil",
+    "fr",
+    "de",
+    "hi",
+    "id",
+    "it",
+    "ja",
+    "ko",
+    "mk",
+    "ms",
+    "fa",
+    "pl",
+    "pt",
+    "ro",
+    "ru",
+    "es",
+    "sv",
+    "th",
+    "tr",
+    "vi",
+}
 
 # Whisper's previous-text prompt is capped at n_text_ctx/2 tokens (224 on base).
 PROMPT_CHAR_LIMIT = 200
@@ -119,6 +158,9 @@ HINT_KEY_ALIASES = {
     "關鍵詞": "keywords",
     "关键字": "keywords",
     "關鍵字": "keywords",
+    "accent": "accent",
+    "口音": "accent",
+    "方言": "accent",
 }
 
 
@@ -138,6 +180,29 @@ def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, **kwargs)
 
 
+def load_env_files() -> None:
+    """Load XAI_API_KEY from a nearby .env if it is not already in the environment."""
+    here = Path(__file__).resolve().parent
+    for path in (Path.cwd() / ".env", here / ".env", Path.home() / ".env"):
+        if not path.is_file():
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, value = line.split("=", 1)
+            name = name.strip()
+            if name.startswith("export "):
+                name = name[7:].strip()
+            value = value.strip().strip("'").strip('"')
+            if name and name not in os.environ:
+                os.environ[name] = value
+
+
 def output_path_for(infile: Path) -> Path:
     return infile.with_name(f"{infile.stem}_trans.txt")
 
@@ -155,6 +220,9 @@ class TranscriptHints:
     topic: str | None = None
     common_words: list[str] = field(default_factory=list)
     keywords: list[str] = field(default_factory=list)
+    accent: str | None = None
+    # Pinyin pairs the speaker tends to merge, e.g. {"zh-z", "ch-c", "sh-s", "n-ng"}.
+    accent_pairs: set[str] = field(default_factory=set)
 
     def glossary_terms(self) -> list[str]:
         seen: set[str] = set()
@@ -257,7 +325,76 @@ def parse_hints(md_path: Path) -> TranscriptHints:
             hints.common_words = split_terms(value)
         elif field_name == "keywords":
             hints.keywords = split_terms(value)
+        elif field_name == "accent":
+            hints.accent = value
+            hints.accent_pairs = interpret_accent(value)
     return hints
+
+
+# Southern-Mandarin mergers: retroflex vs flat initials, back vs front nasals.
+SOUTHERN_ACCENT_PAIRS = {"zh-z", "ch-c", "sh-s", "n-ng"}
+_ACCENT_REGION_TOKENS = (
+    "southern", "south", "南方", "南方口音", "广东", "廣東", "粤", "粵", "广府",
+    "闽", "閩", "福建", "台湾", "台灣", "上海", "江浙", "浙江", "江苏", "江蘇",
+    "吴语", "吳語", "湖南", "湘", "四川", "川", "客家", "cantonese", "hokkien",
+    "taiwan", "shanghai", "min", "wu",
+)
+
+
+def interpret_accent(value: str) -> set[str]:
+    """Map an Accent: description to the pinyin pairs to treat as equal.
+
+    Accepts free text such as "Southern Chinese", "南方口音", or explicit pairs
+    like "zh/z, ch/c, sh/s, -n/-ng" (the wording used in to-do.txt). Also
+    recognises 平翘舌 (zh/z, ch/c, sh/s), 前后鼻音 (n/ng) and l/n.
+    """
+    if not value:
+        return set()
+    low = value.lower()
+    compact = re.sub(r"\s+", "", low)
+    pairs: set[str] = set()
+    if re.search(r"zh\s*[/~\-=,、]\s*z\b|\bz\s*[/~\-=,、]\s*zh", low):
+        pairs.add("zh-z")
+    if re.search(r"ch\s*[/~\-=,、]\s*c\b|\bc\s*[/~\-=,、]\s*ch", low):
+        pairs.add("ch-c")
+    if re.search(r"sh\s*[/~\-=,、]\s*s\b|\bs\s*[/~\-=,、]\s*sh", low):
+        pairs.add("sh-s")
+    if re.search(r"-?\bn\s*[/~=,、]\s*-?ng\b|-?\bng\s*[/~=,、]\s*-?n\b|-n\s*/\s*-ng", low):
+        pairs.add("n-ng")
+    if re.search(r"\bl\s*[/~\-=,、]\s*n\b|\bn\s*[/~\-=,、]\s*l\b", low) or "鼻边" in compact:
+        pairs.add("l-n")
+    if "平翘舌" in compact or "平翹舌" in compact:
+        pairs |= {"zh-z", "ch-c", "sh-s"}
+    if "前后鼻" in compact or "前後鼻" in compact:
+        pairs.add("n-ng")
+    if not pairs:
+        words = set(re.findall(r"[a-z]+", low))
+        if any(
+            (tok in words) if tok.isascii() else (tok in compact)
+            for tok in _ACCENT_REGION_TOKENS
+        ):
+            pairs = set(SOUTHERN_ACCENT_PAIRS)
+    return pairs
+
+
+def accent_normalize_syllable(syl: str, pairs: set[str]) -> str:
+    """Fold one TONE3 pinyin syllable so accent-merged sounds compare equal."""
+    if not pairs or not syl:
+        return syl
+    tone = ""
+    if syl[-1].isdigit():
+        syl, tone = syl[:-1], syl[-1]
+    if "zh-z" in pairs and syl.startswith("zh"):
+        syl = "z" + syl[2:]
+    elif "ch-c" in pairs and syl.startswith("ch"):
+        syl = "c" + syl[2:]
+    elif "sh-s" in pairs and syl.startswith("sh"):
+        syl = "s" + syl[2:]
+    if "l-n" in pairs and syl.startswith("l"):
+        syl = "n" + syl[1:]
+    if "n-ng" in pairs and syl.endswith("ng") and len(syl) > 2:
+        syl = syl[:-1]
+    return syl + tone
 
 
 def load_hints(infile: Path, md_arg: Path | None) -> TranscriptHints | None:
@@ -280,6 +417,9 @@ def load_hints(infile: Path, md_arg: Path | None) -> TranscriptHints | None:
         print(f"  common words: {', '.join(hints.common_words)}", file=sys.stderr)
     if hints.keywords:
         print(f"  keywords: {', '.join(hints.keywords)}", file=sys.stderr)
+    if hints.accent:
+        pairs = ", ".join(sorted(hints.accent_pairs)) or "no known pairs"
+        print(f"  accent: {hints.accent} -> tolerant pinyin: {pairs}", file=sys.stderr)
     return hints
 
 
@@ -367,23 +507,47 @@ def _levenshtein(a: str, b: str) -> int:
     return prev[-1]
 
 
-def _pinyin_join(text: str) -> str | None:
+_PYPINYIN_WARNED = False
+
+
+def _pinyin_join(text: str, accent_pairs: set[str] | None = None) -> str | None:
+    global _PYPINYIN_WARNED
     try:
         from pypinyin import Style, lazy_pinyin
     except ImportError:
+        if not _PYPINYIN_WARNED:
+            _PYPINYIN_WARNED = True
+            print(
+                "Warning: pypinyin is not installed; homophone fixes are disabled.\n"
+                "  python3 -m pip install pypinyin",
+                file=sys.stderr,
+            )
         return None
-    return "".join(lazy_pinyin(text, style=Style.TONE3))
+    syllables = lazy_pinyin(text, style=Style.TONE3)
+    if accent_pairs:
+        syllables = [accent_normalize_syllable(s, accent_pairs) for s in syllables]
+    return "".join(syllables)
 
 
-def apply_pinyin_glossary(text: str, terms: list[str]) -> str:
+def apply_pinyin_glossary(
+    text: str, terms: list[str], accent_pairs: set[str] | None = None
+) -> str:
     """Replace same-length spans whose pinyin is the glossary term (or 1–2 off).
 
     Catches ASR homophones: 撞输/状书 -> 篆书, 比化 -> 笔画, 用比 -> 用笔.
+    With accent_pairs (from the .md Accent: line), sounds the speaker merges
+    (zh/z, ch/c, sh/s, -n/-ng, ...) are folded before comparing: a span whose
+    folded pinyin equals the term's folded pinyin (same tones) also matches,
+    e.g. 宗分 (zong1 fen1) -> 中锋 (zhong1 feng1).
     """
     glossary = [t for t in dict.fromkeys(terms) if len(t) >= 2]
     if not glossary or not text:
         return text
+    pairs = set(accent_pairs or ())
     py_term = {t: _pinyin_join(t) for t in glossary}
+    # Accent-folded pinyin: only an exact folded match counts (tones included),
+    # so the extra tolerance cannot snowball into loose near-misses.
+    py_fold = {t: _pinyin_join(t, pairs) for t in glossary} if pairs else {}
     if not any(py_term.values()):
         return text
     glossary.sort(key=len, reverse=True)
@@ -415,7 +579,8 @@ def apply_pinyin_glossary(text: str, terms: list[str]) -> str:
                 if not win_py:
                     i += 1
                     continue
-                if _levenshtein(win_py, target_py) <= max_dist(term):
+                accent_hit = bool(pairs) and _pinyin_join(window, pairs) == py_fold.get(term)
+                if accent_hit or _levenshtein(win_py, target_py) <= max_dist(term):
                     chars[i : i + n] = list(term)
                     for j in range(n):
                         used[i + j] = True
@@ -556,14 +721,40 @@ def apply_glossary(text: str, terms: list[str]) -> str:
     return "\n".join(out_lines)
 
 
-def polish_transcript(text: str, hints: TranscriptHints | None) -> str:
-    if not text or hints is None:
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_KANA_HANGUL_RE = re.compile(r"[\u3040-\u30ff\uac00-\ud7af]")
+
+
+def effective_script(
+    hints: TranscriptHints | None, language: str | None, text: str = ""
+) -> str | None:
+    """Script to normalise to: the .md choice, else Simplified for Chinese.
+
+    With no .md (or an .md that says just "Chinese"), Chinese output defaults
+    to Simplified. Detected Chinese = Han characters with no kana/hangul.
+    """
+    if hints is not None and hints.script:
+        return hints.script
+    lang = language or (hints.language_code if hints else None)
+    if lang == "zh":
+        return "simplified"
+    if lang is None and text and _CJK_RE.search(text) and not _KANA_HANGUL_RE.search(text):
+        return "simplified"
+    return None
+
+
+def polish_transcript(
+    text: str, hints: TranscriptHints | None, language: str | None = None
+) -> str:
+    if not text:
+        return text
+    text = convert_script(text, effective_script(hints, language, text))
+    if hints is None:
         return text
     terms = correction_terms(hints)
-    text = convert_script(text, hints.script)
     text = apply_char_confusions(text, terms)
     text = apply_glossary(text, terms)
-    text = apply_pinyin_glossary(text, terms)
+    text = apply_pinyin_glossary(text, terms, hints.accent_pairs)
     return text
 
 
@@ -609,8 +800,77 @@ def leading_silence_seconds(path: Path, inspect_s: float = 180.0) -> float:
     return 0.0
 
 
-def ai_correct_transcript(text: str, hints: TranscriptHints | None) -> str:
-    """Optional LLM pass (XAI_API_KEY) to fix remaining Chinese ASR errors."""
+def _ai_language_description(hints: TranscriptHints | None, language: str | None) -> str:
+    if hints is not None and hints.language_label:
+        return hints.language_label
+    script = effective_script(hints, language)
+    if script == "simplified":
+        return "Simplified Chinese"
+    if script == "traditional":
+        return "Traditional Chinese"
+    return {"zh": "Chinese", "en": "English", "ja": "Japanese", "ko": "Korean"}.get(
+        language or "", language or "the original language"
+    )
+
+
+def build_ai_system_prompt(hints: TranscriptHints | None, language: str | None = None) -> str:
+    lang = _ai_language_description(hints, language)
+    vocab: list[str] = []
+    if hints:
+        vocab = correction_terms(hints)
+        if hints.topic:
+            vocab.insert(0, hints.topic)
+    parts = [
+        f"You correct {lang} speech-to-text from a lecture.",
+        f"Write the output in {lang}.",
+        "Keep every [HH:MM:SS] timestamp exactly. Do not add, drop, merge, split, or "
+        "reorder lines; return exactly one output line per input line.",
+        "Do not translate. Fix homophones and likely ASR errors.",
+    ]
+    if hints and hints.topic:
+        parts.append(f"Topic: {hints.topic}.")
+    if hints and hints.accent:
+        pair_txt = ", ".join(p.replace("-", "/") for p in sorted(hints.accent_pairs))
+        parts.append(
+            f"The speaker's accent: {hints.accent}."
+            + (f" She may merge these sounds: {pair_txt}; when a word looks wrong, "
+               "consider the word with the other sound of each pair." if pair_txt else "")
+        )
+    if vocab:
+        parts.append("Prefer these domain words when the audio could match them: " + "、".join(vocab) + "。")
+    return " ".join(parts)
+
+
+_TS_PREFIX_RE = re.compile(r"^\s*(\[[^\]]+\])")
+
+
+def _merge_ai_batch(batch: list[str], fixed: list[str]) -> tuple[list[str], int]:
+    """Align corrected lines to originals by timestamp; keep originals where unmatched.
+
+    Returns (merged_lines, n_kept_original).
+    """
+    queues: dict[str, list[str]] = {}
+    for ln in fixed:
+        m = _TS_PREFIX_RE.match(ln)
+        if m:
+            queues.setdefault(m.group(1), []).append(ln)
+    merged: list[str] = []
+    kept = 0
+    for orig in batch:
+        m = _TS_PREFIX_RE.match(orig)
+        q = queues.get(m.group(1)) if m else None
+        if q:
+            merged.append(q.pop(0))
+        else:
+            merged.append(orig)
+            kept += 1
+    return merged, kept
+
+
+def ai_correct_transcript(
+    text: str, hints: TranscriptHints | None, language: str | None = None
+) -> str:
+    """Optional LLM pass (XAI_API_KEY) to fix remaining ASR errors."""
     key = os.environ.get("XAI_API_KEY") or os.environ.get("OPENAI_API_KEY")
     if not key or not text.strip():
         if not key:
@@ -625,30 +885,19 @@ def ai_correct_transcript(text: str, hints: TranscriptHints | None) -> str:
         else "https://api.openai.com/v1"
     )
     model = "grok-4.5" if "x.ai" in base else "gpt-4o-mini"
-    vocab: list[str] = []
-    if hints:
-        vocab = correction_terms(hints)
-        if hints.topic:
-            vocab.insert(0, hints.topic)
-    system = (
-        "You correct Simplified Chinese speech-to-text from a lecture. "
-        "Keep every [HH:MM:SS] timestamp exactly. Do not add, drop, merge, or "
-        "reorder lines. Do not translate. Fix homophones and likely ASR errors. "
-        "Prefer these domain words when the audio could match them: "
-        + "、".join(vocab)
-        + "。"
-        if vocab
-        else "You correct Simplified Chinese ASR. Keep timestamps. Do not translate."
-    )
+    system = build_ai_system_prompt(hints, language)
     lines = text.splitlines()
     out: list[str] = []
     batch_size = 25
-    import json as _json
-    import urllib.request as _req
 
-    for i in range(0, len(lines), batch_size):
-        batch = lines[i : i + batch_size]
-        payload = _json.dumps(
+    def ask(batch: list[str], strict: bool) -> list[str]:
+        note = (
+            f"Return exactly {len(batch)} lines, one per input line, same order, "
+            "each starting with its original timestamp."
+            if strict
+            else "Return only the lines."
+        )
+        payload = json.dumps(
             {
                 "model": model,
                 "temperature": 0,
@@ -656,13 +905,12 @@ def ai_correct_transcript(text: str, hints: TranscriptHints | None) -> str:
                     {"role": "system", "content": system},
                     {
                         "role": "user",
-                        "content": "Correct this transcript. Return only the lines:\n"
-                        + "\n".join(batch),
+                        "content": f"Correct this transcript. {note}\n" + "\n".join(batch),
                     },
                 ],
             }
         ).encode("utf-8")
-        request = _req.Request(
+        request = urllib.request.Request(
             f"{base}/chat/completions",
             data=payload,
             headers={
@@ -671,23 +919,45 @@ def ai_correct_transcript(text: str, hints: TranscriptHints | None) -> str:
             },
             method="POST",
         )
-        print(
-            f"  AI correcting lines {i + 1}–{i + len(batch)}/{len(lines)}",
-            file=sys.stderr,
-        )
+        with urllib.request.urlopen(request, timeout=90) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = data["choices"][0]["message"]["content"].strip()
+        return [ln.rstrip() for ln in content.splitlines() if ln.strip()]
+
+    total_kept = 0
+    for i in range(0, len(lines), batch_size):
+        batch = lines[i : i + batch_size]
+        span = f"{i + 1}–{i + len(batch)}"
+        print(f"  AI correcting lines {span}/{len(lines)}", file=sys.stderr)
         try:
-            with _req.urlopen(request, timeout=90) as resp:
-                data = _json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"].strip()
-            fixed = [ln.rstrip() for ln in content.splitlines() if ln.strip()]
+            fixed = ask(batch, strict=False)
+            if len(fixed) != len(batch):
+                print(
+                    f"  warning: AI returned {len(fixed)} lines for {len(batch)} "
+                    f"(lines {span}); retrying once",
+                    file=sys.stderr,
+                )
+                fixed = ask(batch, strict=True)
             if len(fixed) == len(batch):
                 out.extend(fixed)
-            else:
-                print("  warning: AI line count mismatch; keeping original batch", file=sys.stderr)
-                out.extend(batch)
+                continue
+            merged, kept = _merge_ai_batch(batch, fixed)
+            total_kept += kept
+            print(
+                f"  warning: AI line count still mismatched (lines {span}); "
+                f"matched by timestamp, kept {kept} original line(s)",
+                file=sys.stderr,
+            )
+            out.extend(merged)
         except Exception as exc:
-            print(f"  warning: AI correction failed ({exc}); keeping original", file=sys.stderr)
+            total_kept += len(batch)
+            print(
+                f"  warning: AI correction failed on lines {span} ({exc}); keeping original",
+                file=sys.stderr,
+            )
             out.extend(batch)
+    if total_kept:
+        print(f"  AI pass kept {total_kept} line(s) uncorrected", file=sys.stderr)
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
@@ -1244,6 +1514,226 @@ def transcribe_openai_whisper(
     return (text + "\n") if text else ""
 
 
+def grok_stt_keyterms(hints: TranscriptHints | None) -> list[str]:
+    """Domain terms for Grok STT keyterm biasing (max 100, 50 chars each)."""
+    if hints is None:
+        return []
+    terms: list[str] = []
+    seen: set[str] = set()
+    for term in correction_terms(hints):
+        t = term.strip()
+        if not t or t in seen or len(t) > GROK_STT_KEYTERM_CHARS:
+            continue
+        seen.add(t)
+        terms.append(t)
+        if len(terms) >= GROK_STT_MAX_KEYTERMS:
+            break
+    return terms
+
+
+def _join_stt_tokens(tokens: list[str]) -> str:
+    parts = [t.strip() for t in tokens if t and t.strip()]
+    if not parts:
+        return ""
+    blob = "".join(parts)
+    if re.search(r"[\u4e00-\u9fff]", blob):
+        s = "".join(parts)
+        s = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", s)
+        return s
+    return " ".join(parts)
+
+
+def grok_words_to_transcript(words: list[dict], *, gap_s: float = 0.8, max_span_s: float = 10.0) -> str:
+    """Group word-level STT timestamps into [HH:MM:SS] cue lines."""
+    cues: list[Cue] = []
+    current: list[tuple[str, float, float]] = []
+
+    def flush() -> None:
+        if not current:
+            return
+        start = current[0][1]
+        text = _join_stt_tokens([w[0] for w in current])
+        if text:
+            cues.append(Cue(start, current[-1][2], text))
+        current.clear()
+
+    for raw in words:
+        token = str(raw.get("text") or "").strip()
+        if not token:
+            continue
+        try:
+            start = float(raw.get("start") or 0.0)
+            end = float(raw.get("end") or start)
+        except (TypeError, ValueError):
+            continue
+        if current:
+            prev_tok, _prev_start, prev_end = current[-1]
+            gap = start - prev_end
+            span = end - current[0][1]
+            ended = prev_tok.endswith(("。", "！", "？", ".", "!", "?", "；"))
+            if gap >= gap_s or span >= max_span_s or ended:
+                flush()
+        current.append((token, start, end))
+    flush()
+    return cues_to_transcript(cues)
+
+
+def _multipart_stt_body(
+    fields: list[tuple[str, str]],
+    filename: str,
+    file_bytes: bytes,
+    content_type: str,
+) -> tuple[bytes, str]:
+    boundary = "----GrokSTT" + uuid.uuid4().hex
+    chunks: list[bytes] = []
+    for name, value in fields:
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode("utf-8")
+        )
+    chunks.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode("utf-8")
+    )
+    chunks.append(file_bytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("ascii"))
+    return b"".join(chunks), boundary
+
+
+def _stt_form_fields(
+    language: str | None, keyterms: list[str], *, include_language: bool
+) -> list[tuple[str, str]]:
+    fields: list[tuple[str, str]] = [("model", GROK_STT_MODEL)]
+    lang = (language or "").strip().lower()
+    if include_language and lang:
+        fields.append(("language", lang))
+        if lang in STT_FORMAT_LANGUAGES:
+            fields.append(("format", "true"))
+    for term in keyterms:
+        fields.append(("keyterm", term))
+    return fields
+
+
+def transcribe_grok_stt(
+    audio: Path,
+    language: str | None,
+    keyterms: list[str] | None = None,
+) -> str:
+    """Batch-transcribe a local audio file with Grok Voice Transcribe 2.0."""
+    load_env_files()
+    key = os.environ.get("XAI_API_KEY")
+    if not key:
+        return ""
+    keyterms = keyterms or []
+    size_mb = audio.stat().st_size / (1024 * 1024)
+    if audio.stat().st_size > 500 * 1024 * 1024:
+        die(
+            f"Audio file is {size_mb:.0f} MB; Grok Transcribe accepts at most 500 MB."
+        )
+    print(
+        f"Transcribing with Grok Voice Transcribe 2.0 ({size_mb:.1f} MB) ...",
+        file=sys.stderr,
+    )
+    if language:
+        print(f"  language: {language}", file=sys.stderr)
+    if keyterms:
+        shown = "、".join(keyterms[:12])
+        extra = f" (+{len(keyterms) - 12} more)" if len(keyterms) > 12 else ""
+        print(f"  keyterms: {shown}{extra}", file=sys.stderr)
+
+    file_bytes = audio.read_bytes()
+    filename = audio.name or "audio.wav"
+    suffix = audio.suffix.lower()
+    content_type = {
+        ".wav": "audio/wav",
+        ".mp3": "audio/mpeg",
+        ".flac": "audio/flac",
+        ".m4a": "audio/mp4",
+        ".mp4": "video/mp4",
+        ".ogg": "audio/ogg",
+    }.get(suffix, "application/octet-stream")
+    duration_s = media_duration_seconds(audio)
+    timeout = max(300.0, duration_s + 120.0)
+
+    def post(include_language: bool) -> dict:
+        fields = _stt_form_fields(language, keyterms, include_language=include_language)
+        body, boundary = _multipart_stt_body(fields, filename, file_bytes, content_type)
+        request = urllib.request.Request(
+            GROK_STT_URL,
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    include_lang = bool(language)
+    try:
+        data = post(include_lang)
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")[:800]
+        except Exception:
+            pass
+        if include_lang and exc.code == 400:
+            print(
+                f"  Grok STT rejected language={language!r}; retrying without it",
+                file=sys.stderr,
+            )
+            try:
+                data = post(False)
+            except urllib.error.HTTPError as exc2:
+                detail = ""
+                try:
+                    detail = exc2.read().decode("utf-8", errors="replace")[:800]
+                except Exception:
+                    pass
+                print(
+                    f"  Grok Transcribe HTTP {exc2.code}: {detail or exc2.reason}",
+                    file=sys.stderr,
+                )
+                return ""
+        else:
+            print(
+                f"  Grok Transcribe HTTP {exc.code}: {err_body or exc.reason}",
+                file=sys.stderr,
+            )
+            return ""
+    except Exception as exc:
+        print(f"  Grok Transcribe failed: {exc}", file=sys.stderr)
+        return ""
+
+    detected = data.get("language")
+    dur = data.get("duration")
+    if detected or dur is not None:
+        extra = []
+        if detected:
+            extra.append(str(detected))
+        if dur is not None:
+            extra.append(f"{dur}s")
+        print(f"  Grok STT: {', '.join(extra)}", file=sys.stderr)
+
+    words = data.get("words") or []
+    if words:
+        text = grok_words_to_transcript(words)
+        if text.strip():
+            return text
+    raw = (data.get("text") or "").strip()
+    if not raw:
+        return ""
+    return raw + "\n"
+
+
 def transcribe_audio(
     infile: Path,
     audio: Path,
@@ -1252,7 +1742,29 @@ def transcribe_audio(
     prompt: str | None = None,
     chunk_ms: int = WHISPER_CHUNK_MS,
     on_progress: Callable[[str], None] | None = None,
+    asr: str = "auto",
+    hints: TranscriptHints | None = None,
 ) -> str:
+    load_env_files()
+    key = os.environ.get("XAI_API_KEY")
+    want_grok = asr == "grok" or (asr == "auto" and bool(key))
+    if asr == "grok" and not key:
+        die(
+            "Grok Voice Transcribe 2.0 needs XAI_API_KEY.\n"
+            "  export XAI_API_KEY=xai-...\n"
+            "  or put it in a .env file next to transcript.py"
+        )
+    if want_grok and key:
+        text = transcribe_grok_stt(audio, language, grok_stt_keyterms(hints))
+        if text.strip():
+            return text
+        if asr == "grok":
+            die("Grok Voice Transcribe 2.0 returned no text.")
+        print(
+            "Grok Transcribe produced no text; falling back to Whisper.",
+            file=sys.stderr,
+        )
+
     if find_whisper_cli():
         model_path = ensure_model(model)
         print(f"Transcribing with whisper.cpp ({model}) ...", file=sys.stderr)
@@ -1321,6 +1833,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Transcribe in N-second windows to contain Whisper loops (0 = whole file).",
     )
     parser.add_argument(
+        "--asr",
+        choices=("auto", "grok", "whisper"),
+        default="auto",
+        help=(
+            "Speech-to-text engine: grok (Grok Voice Transcribe 2.0), whisper, "
+            "or auto (Grok when XAI_API_KEY is set, else Whisper)."
+        ),
+    )
+    parser.add_argument(
         "--ai",
         action="store_true",
         help="After ASR, ask Grok (XAI_API_KEY) to fix remaining Chinese errors using the .md vocabulary.",
@@ -1330,6 +1851,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    load_env_files()
     infile: Path = args.infile.expanduser().resolve()
     if not infile.exists():
         die(f"Input file not found: {infile}")
@@ -1351,7 +1873,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Found embedded subtitles; extracting ...", file=sys.stderr)
         srt = extract_subtitles(ffmpeg, infile)
         if srt:
-            text = polish_transcript(srt_to_transcript(srt), hints)
+            text = polish_transcript(srt_to_transcript(srt), hints, language)
             outfile.write_text(text, encoding="utf-8")
             print(f"Wrote {outfile}")
             return 0
@@ -1360,8 +1882,15 @@ def main(argv: list[str] | None = None) -> int:
     if "audio" not in kinds:
         die(f"No audio or subtitle stream in {infile}")
 
+    if args.asr == "grok" and not os.environ.get("XAI_API_KEY"):
+        die(
+            "Grok Voice Transcribe 2.0 needs XAI_API_KEY.\n"
+            "  export XAI_API_KEY=xai-...\n"
+            "  or put it in a .env file next to transcript.py"
+        )
+
     def save_progress(raw: str) -> None:
-        outfile.write_text(polish_transcript(raw, hints), encoding="utf-8")
+        outfile.write_text(polish_transcript(raw, hints, language), encoding="utf-8")
 
     chunk_ms = args.chunk_seconds * 1000 if args.chunk_seconds > 0 else 0
 
@@ -1377,6 +1906,8 @@ def main(argv: list[str] | None = None) -> int:
             prompt,
             chunk_ms=chunk_ms,
             on_progress=save_progress,
+            asr=args.asr,
+            hints=hints,
         )
 
     if not text.strip():
@@ -1386,10 +1917,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         text = ""
     else:
-        text = polish_transcript(text, hints)
+        text = polish_transcript(text, hints, language)
         if args.ai:
-            text = ai_correct_transcript(text, hints)
-            text = polish_transcript(text, hints)
+            text = ai_correct_transcript(text, hints, language)
+            text = polish_transcript(text, hints, language)
 
     outfile.write_text(text, encoding="utf-8")
     print(f"Wrote {outfile}")

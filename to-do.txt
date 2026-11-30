@@ -14,4 +14,11 @@ Change gen-sub.py as: always add subtitle (texts at the bottom of screen); if -v
 Back to transcript.py: the starting point of the transcript is incorrect.  Should not be 00:00:00.  Should use the actual time in the video.
 Also the Chinese transcripting errors are quite numerous, is there any way to use AI or use the topic or keywords or common words as specified in the .md file to help improve the transcription?
 
+Transcript.py: there are still a lot of mistakes in the transcription, can you find a way (through AI?) to improve accuracy?  Use the information in the *.md file.  I add an attribute there called "Accent":  I have Southern Chinese accent which when speaking Mandarin Chinese, she sounds such as zh/z, sh/s, ch/c -n/-ng often get mixup.  Can you use this attribute (and others) and find a way to improve the accuracy?
+
+Transcript.py: output Chinese text should use Simplified Chinese script rather than Traditional Chinese script (as indicated in the *.md file "language" attribute.
+
 - condense to a new video with selected scene, paintings at the end, 4x speed for painting action, and created a 1 min video
+
+- Can we try Grok Transcribe 2.0 to improve the accuracy?
+

@@ -50,7 +50,7 @@ trans-to-eng.py         -->  infile_trans-en.txt
 | [ffmpeg](https://ffmpeg.org/) + ffprobe | all | `brew install ffmpeg` |
 | [whisper.cpp](https://github.com/ggerganov/whisper.cpp) CLI *or* `openai-whisper` | `transcript.py` | Models land in `~/.cache/whisper-cpp` |
 | `zhconv` | script normalize | `pip install zhconv` |
-| `pypinyin` | homophone fixes | `pip install pypinyin` |
+| `pypinyin` | homophone fixes | `pip install pypinyin` (without it the pinyin fixes are skipped, with a warning) |
 | macOS `say` | `gen-sub.py -v` | Eddy (US English) / Eddy (China mainland) |
 | `XAI_API_KEY` | `transcript.py --ai` | Optional Grok cleanup |
 
@@ -62,24 +62,27 @@ Same stem as the video. Keys can be English or Chinese:
 
 ```markdown
 Language: Simplified Chinese
-Topic: 山水画 · 王翎风格
+Topic: 山水画 · 王翚风格
 Common words: 笔画, 笔法, 起笔, 行笔, 收笔
-Keywords: 王翎, 王石谷, 篆书, 甲骨文
+Keywords: 王翚, 王石谷, 篆书, 甲骨文
+Accent: Southern Chinese (zh/z, ch/c, sh/s, -n/-ng)
 ```
+
+`Accent` (or `口音`) is optional. A region (`Southern Chinese`, `南方口音`) or explicit pairs (`zh/z`, `ch/c`, `sh/s`, `-n/-ng`, `l/n`, `平翘舌`, `前后鼻音`) make the homophone fix treat those sounds as equal, and are passed to the `--ai` prompt.
 
 That file:
 
-- Sets Whisper language and simplified vs traditional conversion
+- Sets Whisper language and simplified vs traditional conversion (Chinese with no `.md`, or with just "Chinese", defaults to Simplified)
 - Seeds the ASR prompt with topic + glossary
 - Fixes common homophones (`撞输` → `篆书`, `用比` → `用笔`)
-- Keeps keywords bilingual in English: `Wang Hui (王翎)`
+- Keeps keywords bilingual in English: `Wang Hui (王翚)`
 - Shows both languages on screen while TTS reads only one
 
-Built-in English map: `王翎` / `王石谷`, `篆书`, `甲骨文`. Other keywords are translated on the fly.
+Built-in English map: `王翚` / `王石谷`, `篆书`, `甲骨文`. Other keywords are translated on the fly.
 
 ## Usage
 
-Run from this repo. Swap `infile` for your stem (sample lesson: `2026-03-29 山水-王翎风格`).
+Run from this repo. Swap `infile` for your stem (sample lesson: `2026-03-29 山水-王翚风格`).
 
 ### 1. Transcribe
 
@@ -119,7 +122,8 @@ python3 gen-sub.py -v infile.mp4 infile_trans.txt              # Chinese TTS
 python3 gen-sub.py -v infile.mp4 infile_trans-en.txt           # English TTS
 #   --voice "Eddy (English (US))"
 #   --md infile.md
-#   -o out.mp4
+#   -o out.mp4             # existing outputs are overwritten
+#   --max-sub-seconds 7    # longest time one subtitle stays on screen
 ```
 
 | Command | Video | SRT |
@@ -128,16 +132,16 @@ python3 gen-sub.py -v infile.mp4 infile_trans-en.txt           # English TTS
 | `gen-sub.py -v` + Chinese transcript | `infile-sub_ch.mp4` | `infile-sub_ch.srt` |
 | `gen-sub.py -v` + English transcript | `infile-sub_en.mp4` | `infile-sub_en.srt` |
 
-With `-v`, the voice reads the English half of a keyword; the burned subtitle keeps both (`English (中文)` or `中文 (English)`). Overlong TTS cues are sped up with ffmpeg `atempo`. TTS is macOS `say`.
+With `-v`, the voice reads the English half of a keyword; the burned subtitle keeps both (`English (中文)` or `中文 (English)`). Each subtitle stays up for a reading-speed estimate (1.2–7 s, never past the next cue), so lines do not linger through silent painting. Overlong TTS cues are sped up with ffmpeg `atempo`. TTS is macOS `say`.
 
 ## Sample files
 
-Lesson: **2026-03-29 山水-王翎风格** (Wang Hui–style landscape).
+Lesson: **2026-03-29 山水-王翚风格** (Wang Hui–style landscape).
 
-- `2026-03-29 山水-王翎风格.md` — language / topic / keywords
-- `2026-03-29 山水-王翎风格_trans.txt` — Chinese transcript
-- `2026-03-29 山水-王翎风格_trans-en.txt` — English transcript
-- `2026-03-29 山水-王翎风格-sub.srt` — subtitle track
+- `2026-03-29 山水-王翚风格.md` — language / topic / keywords
+- `2026-03-29 山水-王翚风格_trans.txt` — Chinese transcript
+- `2026-03-29 山水-王翚风格_trans-en.txt` — English transcript
+- `2026-03-29 山水-王翚风格-sub.srt` — subtitle track
 
 Source video stays local (`.gitignore`).
 

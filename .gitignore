@@ -15,3 +15,10 @@ venv/
 archive/
 temp/
 *.mae
+
+# Local media / secrets
+*.mp3
+*.wav
+*.m4a
+*.aac
+.env
