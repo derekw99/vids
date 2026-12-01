@@ -227,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Show what would happen; create nothing, run no ASR.")
     ap.add_argument("--force", action="store_true", help="Re-transcribe even if {stem}_trans.txt exists.")
     ap.add_argument("--md-only", action="store_true", help="Only create missing .md sidecars; no ASR.")
-    ap.add_argument("--asr", choices=["auto", "grok", "whisper"], default=None,
+    ap.add_argument("--asr", choices=["auto", "grok", "whisper", "paraformer", "sensevoice"], default=None,
                     help="Passed to transcript.py (default: transcript.py's own default, auto).")
     ap.add_argument("--model", default=None, help="Whisper model, passed to transcript.py (its default: base).")
     ap.add_argument("--ai", action="store_true", help="Pass --ai to transcript.py (Grok post-correction).")

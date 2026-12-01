@@ -53,6 +53,7 @@ trans-to-eng.py         -->  infile_trans-en.txt
 | `pypinyin` | homophone fixes | `pip install pypinyin` (without it the pinyin fixes are skipped, with a warning) |
 | macOS `say` | `gen-sub.py -v` | Eddy (US English) / Eddy (China mainland) |
 | `XAI_API_KEY` | `transcript.py --ai` | Optional Grok cleanup |
+| [FunASR](https://github.com/modelscope/FunASR) env | `transcript.py --asr paraformer` / `sensevoice` | Separate Python env (torch + `funasr`, `numpy<2`) at `~/.venvs/asr`, or set `VIDS_ASR_PYTHON`; models cache in `~/.cache/modelscope` |
 
 `.mp4` / `.mov` are gitignored. Keep source video next to the scripts.
 
@@ -88,7 +89,9 @@ Run from this repo. Swap `infile` for your stem (sample lesson: `2026-03-29 å±±æ
 
 ```bash
 python3 transcript.py infile.mp4
-#   --model small          # default: base
+#   --asr paraformer       # local FunASR Paraformer-zh (+VAD, punctuation, .md hotwords); best on Chinese in tests
+#   --asr whisper|grok|sensevoice|auto   # default: auto (Grok if XAI_API_KEY, else Whisper)
+#   --model small          # Whisper model, default: base
 #   --language zh          # overrides sidecar
 #   --md path/to/hints.md
 #   --force-asr            # ignore embedded subtitles

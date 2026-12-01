@@ -5,6 +5,7 @@ Usage:
     python3 transcript.py infile.mp4
     python3 transcript.py --asr grok infile.mp4     # Grok Voice Transcribe 2.0
     python3 transcript.py --asr whisper infile.mp4  # local Whisper
+    python3 transcript.py --asr paraformer infile.mp4  # local FunASR Paraformer-zh
 
 Writes infile_trans.txt next to the input video. Uses an embedded subtitle
 track when one exists; otherwise transcribes the audio.
@@ -86,8 +87,19 @@ STT_FORMAT_LANGUAGES = {
     "vi",
 }
 
-# Whisper's previous-text prompt is capped at n_text_ctx/2 tokens (224 on base).
-PROMPT_CHAR_LIMIT = 200
+# whisper.cpp keeps a carried --prompt only within min(-mc, n_text_ctx/2) - 1
+# tokens; with -mc 0 that was 1 token, so the .md hints were silently dropped.
+# Chinese runs ~1-2 tokens per character, so cap the prompt at 60 characters
+# (well under WHISPER_PROMPT_CTX tokens) and pass -mc WHISPER_PROMPT_CTX when
+# a prompt is set.
+PROMPT_CHAR_LIMIT = 60
+WHISPER_PROMPT_CTX = 128
+
+# Local FunASR engines (paraformer, sensevoice) run in a separate Python env
+# with torch + funasr, via funasr_asr.py next to this script.
+FUNASR_PYTHON_DEFAULT = Path.home() / ".venvs" / "asr" / "bin" / "python"
+FUNASR_HELPER = Path(__file__).resolve().parent / "funasr_asr.py"
+FUNASR_ENGINES = ("paraformer", "sensevoice")
 
 # Anti-loop: Whisper can get stuck repeating one phrase (especially on
 # silence, music, or brush-stroke noise). Process short windows with no
@@ -454,25 +466,35 @@ def build_initial_prompt(hints: TranscriptHints | None) -> str | None:
     """Build a Whisper previous-text prompt that looks like domain speech."""
     if hints is None:
         return None
-    chunks: list[str] = []
+    # Priority: script cue, keywords, common words, topic-implied terms, topic.
+    # Whole terms are added only while the prompt stays under PROMPT_CHAR_LIMIT.
     if hints.script == "simplified":
-        chunks.append("以下是普通话简体中文。")
+        prompt = "以下是普通话简体中文。"
     elif hints.script == "traditional":
-        chunks.append("以下是國語繁體中文。")
+        prompt = "以下是國語繁體中文。"
+    else:
+        prompt = ""
+    terms = list(
+        dict.fromkeys(
+            t.strip()
+            for t in [*hints.keywords, *hints.common_words, *topic_extra_terms(hints)]
+            if t and t.strip()
+        )
+    )
+    picked: list[str] = []
+    for term in terms:
+        trial = prompt + "、".join([*picked, term]) + "。"
+        if len(trial) > PROMPT_CHAR_LIMIT:
+            break
+        picked.append(term)
+    if picked:
+        prompt += "、".join(picked) + "。"
     if hints.topic:
-        topic = hints.topic.strip()
-        chunks.append(f"这一课讲{topic}。")
-    words = list(dict.fromkeys([*hints.common_words, *topic_extra_terms(hints)]))
-    if words:
-        chunks.append("常说" + "、".join(words) + "。")
-    if hints.keywords:
-        chunks.append("专有名词：" + "、".join(hints.keywords) + "。")
-    prompt = "".join(chunks).strip()
-    if not prompt:
-        return None
-    if len(prompt) > PROMPT_CHAR_LIMIT:
-        prompt = prompt[-PROMPT_CHAR_LIMIT:]
-    return prompt
+        trial = prompt + f"这一课讲{hints.topic.strip()}。"
+        if len(trial) <= PROMPT_CHAR_LIMIT:
+            prompt = trial
+    prompt = prompt.strip()
+    return prompt[:PROMPT_CHAR_LIMIT] or None
 
 
 def convert_script(text: str, script: str | None) -> str:
@@ -1341,8 +1363,9 @@ def _whisper_cmd(
         "-l",
         language or "auto",
         # 0 = do not feed previous decoded text back in (stops repeat loops).
+        # With a carried prompt, -mc also caps the prompt, so allow it room.
         "-mc",
-        "0",
+        str(WHISPER_PROMPT_CTX) if prompt else "0",
         "--suppress-nst",
         "--no-speech-thold",
         "0.7",
@@ -1734,6 +1757,60 @@ def transcribe_grok_stt(
     return raw + "\n"
 
 
+def funasr_hotwords(hints: TranscriptHints | None) -> str:
+    """Space-separated hotwords for Paraformer: .md keywords + common words + topic terms."""
+    if hints is None:
+        return ""
+    terms = [*hints.keywords, *hints.common_words, *correction_terms(hints)]
+    seen: list[str] = []
+    for term in terms:
+        # "山水-龚贤笔法" -> "山水", "龚贤笔法": hotwords must be single phrases.
+        for t in re.split(r"[\s\-—_、，,;；:：·《》<>()（）\[\]【】]+", term):
+            t = t.strip()
+            parts = [t]
+            # "龚贤笔法" / "王翚风格" -> also the bare name "龚贤" / "王翚".
+            for suffix in ("笔法", "风格", "画法", "技法"):
+                if t.endswith(suffix) and len(t) > len(suffix) + 1:
+                    parts.append(t[: -len(suffix)])
+            for part in parts:
+                if part and part not in seen:
+                    seen.append(part)
+    return " ".join(seen[:100])
+
+
+def transcribe_funasr(engine: str, audio: Path, hints: TranscriptHints | None) -> str:
+    """Run a local FunASR engine via funasr_asr.py in VIDS_ASR_PYTHON's env."""
+    py = Path(os.environ.get("VIDS_ASR_PYTHON") or FUNASR_PYTHON_DEFAULT).expanduser()
+    if not py.exists():
+        die(
+            f"--asr {engine} needs the FunASR env at {py}.\n"
+            "  Set VIDS_ASR_PYTHON to a python with funasr + torch installed."
+        )
+    if not FUNASR_HELPER.exists():
+        die(f"Missing helper: {FUNASR_HELPER}")
+    hot = funasr_hotwords(hints) if engine == "paraformer" else ""
+    print(f"Transcribing with FunASR {engine} ({py}) ...", file=sys.stderr)
+    if hot:
+        print(f"  hotwords: {hot[:80]}{' ...' if len(hot) > 80 else ''}", file=sys.stderr)
+    out_json = audio.with_name(f"{engine}.json")
+    cmd = [str(py), str(FUNASR_HELPER), "--engine", engine]
+    if hot:
+        cmd += ["--hotwords", hot]
+    cmd += [str(audio), str(out_json)]
+    env = dict(os.environ)
+    env.pop("XAI_API_KEY", None)  # the helper never needs it
+    result = subprocess.run(cmd, env=env)
+    if result.returncode != 0 or not out_json.exists():
+        die(f"FunASR {engine} failed (exit {result.returncode}).")
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    cues = [
+        Cue(float(c["start"]), c.get("end"), str(c["text"]))
+        for c in data.get("cues", [])
+        if str(c.get("text", "")).strip()
+    ]
+    return cues_to_transcript(cues)
+
+
 def transcribe_audio(
     infile: Path,
     audio: Path,
@@ -1745,6 +1822,12 @@ def transcribe_audio(
     asr: str = "auto",
     hints: TranscriptHints | None = None,
 ) -> str:
+    if asr in FUNASR_ENGINES:
+        text = transcribe_funasr(asr, audio, hints)
+        if not text.strip():
+            die(f"FunASR {asr} returned no text.")
+        return text
+
     load_env_files()
     key = os.environ.get("XAI_API_KEY")
     want_grok = asr == "grok" or (asr == "auto" and bool(key))
@@ -1834,11 +1917,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--asr",
-        choices=("auto", "grok", "whisper"),
+        choices=("auto", "grok", "whisper", *FUNASR_ENGINES),
         default="auto",
         help=(
             "Speech-to-text engine: grok (Grok Voice Transcribe 2.0), whisper, "
-            "or auto (Grok when XAI_API_KEY is set, else Whisper)."
+            "paraformer / sensevoice (local FunASR via VIDS_ASR_PYTHON, default "
+            "~/.venvs/asr/bin/python), or auto (Grok when XAI_API_KEY is set, "
+            "else Whisper)."
         ),
     )
     parser.add_argument(
