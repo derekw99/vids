@@ -140,8 +140,12 @@ Full batch, in the background, with a log:
 
 ```bash
 cd ~/Documents/vids
-nohup python3 lecture-transcribe.py --asr paraformer > /tmp/lecture-transcribe.log 2>&1 &
-echo "PID $!"
+nohup python3 lecture-transcribe.py --asr paraformer < /dev/null > /tmp/lecture-transcribe.log 2>&1 &
+```
+
+The `< /dev/null` matters: without it, `ffmpeg` tries to read the terminal and the shell suspends the background job ("suspended (tty output)"). If that happens, run `kill %1; pkill -f transcript.py; pkill ffmpeg` and start it again with the line above.
+
+```bash
 
 # Watch progress
 tail -f /tmp/lecture-transcribe.log
