@@ -4,6 +4,8 @@ Transcribe a video, translate the transcript, and burn subtitles (optional TTS d
 
 Aimed at Chinese painting / calligraphy lessons, but the three scripts work on any `infile.mp4` plus an optional `infile.md` sidecar.
 
+To install the engines and batch-transcribe the lecture library, see [how-to.md](how-to.md).
+
 ## Demo
 
 > **No clip attached yet.** GitHub only plays videos uploaded through the web editor, not files committed to the repo.
