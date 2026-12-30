@@ -33,6 +33,7 @@ Note: existing output .mp4/.srt files are overwritten without asking.
 from __future__ import annotations
 
 import argparse
+import math
 import importlib.util
 import re
 import shutil
@@ -654,70 +655,160 @@ def bi_build_events(
     return events, stats
 
 
+LATIN_RUN_RE = re.compile(r"[A-Za-z0-9]+(?:[.'\u2019\-][A-Za-z0-9]+)*")
+
+
 def _disp_width(ch: str) -> float:
-    return 1.0 if ord(ch) > 0x2E80 else 0.55
+    return 1.0 if ord(ch) > 0x2E80 else 0.5
+
+
+def _text_width(text: str) -> float:
+    return sum(_disp_width(c) for c in text)
 
 
 ZH_BREAK_AFTER = "，。！？；：、,.;:!?）)》」』…"
+ZH_NO_LINE_START = ZH_BREAK_AFTER + "”’"
+SHORT_LINE_WIDTH = 4.0   # a last line narrower than this (CJK chars) counts as a short fragment
+
+
+def zh_tokens(text: str) -> list[str]:
+    """Split Chinese text into unbreakable tokens: Latin words/numbers stay whole."""
+    tokens: list[str] = []
+    i = 0
+    while i < len(text):
+        m = LATIN_RUN_RE.match(text, i)
+        if m:
+            tokens.append(m.group(0))
+            i = m.end()
+        else:
+            tokens.append(text[i])
+            i += 1
+    return tokens
+
+
+def _zh_break_ok(tokens: list[str], k: int) -> bool:
+    """May a line break fall between tokens[k-1] and tokens[k]?"""
+    if k <= 0 or k >= len(tokens):
+        return False
+    nxt = tokens[k]
+    if nxt[0] in ZH_NO_LINE_START:
+        return False
+    # keep a Latin word attached to directly adjacent Chinese? no restriction, but
+    # never split inside a Latin run (tokens already keep runs whole)
+    return True
 
 
 def wrap_zh(text: str, width: float = BI_ZH_WRAP) -> list[str]:
-    text = text.strip()
-    if sum(_disp_width(c) for c in text) <= width:
-        return [text] if text else []
-    lines: list[str] = []
-    rest = text
-    while sum(_disp_width(c) for c in rest) > width:
-        acc = 0.0
-        cut = 0
-        for idx, ch in enumerate(rest):
-            acc += _disp_width(ch)
-            if acc > width:
-                break
-            cut = idx + 1
-        # prefer a break after punctuation in the second half of the line
-        best = 0
-        for idx in range(cut):
-            if rest[idx] in ZH_BREAK_AFTER and idx + 1 >= cut * 0.5:
-                best = idx + 1
-        if best:
-            cut = best
-        # balance: if this is the only break needed, split near the middle at punctuation
-        if sum(_disp_width(c) for c in rest) <= 2 * width:
-            total = sum(_disp_width(c) for c in rest)
-            acc = 0.0
-            mid_best = 0
-            for idx, ch in enumerate(rest):
-                acc += _disp_width(ch)
-                if ch in ZH_BREAK_AFTER and total * 0.3 <= acc <= width:
-                    mid_best = idx + 1
-            if mid_best:
-                cut = mid_best
-        cut = max(1, cut)
-        lines.append(rest[:cut].strip())
-        rest = rest[cut:].strip()
-    if rest:
-        lines.append(rest)
-    # Never leave closing punctuation or a single character alone on a line.
-    fixed: list[str] = []
-    for ln in lines:
-        if fixed and (ln[0] in ZH_BREAK_AFTER or len(ln) <= 1 or (len(ln) <= 2 and ln[-1] in ZH_BREAK_AFTER)):
-            fixed[-1] += ln
-        else:
-            fixed.append(ln)
-    if len(fixed) >= 2 and len(fixed[0]) <= 1:
-        fixed[1] = fixed[0] + fixed[1]
-        fixed.pop(0)
-    return fixed
+    text = " ".join(text.split()) if text.isascii() else text.strip()
+    if not text:
+        return []
+    if _text_width(text) <= width:
+        return [text]
+    tokens = zh_tokens(text)
+    n = len(tokens)
+    cum = [0.0]
+    for t in tokens:
+        cum.append(cum[-1] + _text_width(t))
+    total = cum[-1]
+    nlines = max(2, math.ceil(total / width - 1e-9))
+    target = total / nlines
+
+    def line_w(a: int, b: int) -> float:
+        return cum[b] - cum[a]
+
+    # dynamic programming: choose nlines-1 breaks minimizing deviation from equal widths
+    INF = float("inf")
+    best = [[INF] * (n + 1) for _ in range(nlines + 1)]
+    prev = [[-1] * (n + 1) for _ in range(nlines + 1)]
+    best[0][0] = 0.0
+    for ln in range(1, nlines + 1):
+        for b in range(1, n + 1):
+            if ln < nlines and not _zh_break_ok(tokens, b):
+                continue
+            if ln == nlines and b != n:
+                continue
+            for a in range(ln - 1, b):
+                if best[ln - 1][a] == INF:
+                    continue
+                if ln > 1 and not _zh_break_ok(tokens, a):
+                    continue
+                w = line_w(a, b)
+                if w > width + 1e-9:
+                    continue
+                cost = best[ln - 1][a] + (w - target) ** 2
+                # prefer breaks after punctuation
+                if b < n and tokens[b - 1][-1] in ZH_BREAK_AFTER:
+                    cost -= 1.5
+                if cost < best[ln][b]:
+                    best[ln][b] = cost
+                    prev[ln][b] = a
+    if best[nlines][n] == INF:
+        # fallback: greedy by tokens (e.g. a single Latin word wider than the line)
+        lines: list[str] = []
+        cur = ""
+        for t in tokens:
+            if cur and _text_width(cur + t) > width and t[0] not in ZH_NO_LINE_START:
+                lines.append(cur.strip())
+                cur = t
+            else:
+                cur += t
+        if cur.strip():
+            lines.append(cur.strip())
+        return lines
+    cuts = [n]
+    b = n
+    for ln in range(nlines, 0, -1):
+        b = prev[ln][b]
+        cuts.append(b)
+    cuts.reverse()
+    return ["".join(tokens[a:b]).strip() for a, b in zip(cuts, cuts[1:]) if "".join(tokens[a:b]).strip()]
 
 
 def wrap_en(text: str, width: int = BI_EN_WRAP) -> list[str]:
-    import textwrap
-
     text = " ".join(text.split())
     if not text:
         return []
-    return textwrap.wrap(text, width=width, break_long_words=False, break_on_hyphens=False) or [text]
+    words = text.split(" ")
+    if len(text) <= width:
+        return [text]
+    nlines = max(2, math.ceil(len(text) / width))
+    # balanced wrap: minimize squared deviation from equal line lengths, lines <= width
+    n = len(words)
+    wl = [len(w) for w in words]
+    INF = float("inf")
+    while True:
+        target = (len(text) + (nlines - 1)) / nlines
+        best = [[INF] * (n + 1) for _ in range(nlines + 1)]
+        prev = [[-1] * (n + 1) for _ in range(nlines + 1)]
+        best[0][0] = 0.0
+        for ln in range(1, nlines + 1):
+            for b in range(1, n + 1):
+                if ln == nlines and b != n:
+                    continue
+                for a in range(ln - 1, b):
+                    if best[ln - 1][a] == INF:
+                        continue
+                    seg = sum(wl[a:b]) + (b - a - 1)
+                    if seg > width and b - a > 1:
+                        continue
+                    cost = best[ln - 1][a] + (seg - target) ** 2
+                    if b < n and words[b - 1][-1] in ",.;:!?":
+                        cost -= 4.0
+                    if cost < best[ln][b]:
+                        best[ln][b] = cost
+                        prev[ln][b] = a
+        if best[nlines][n] != INF:
+            break
+        nlines += 1
+        if nlines > n:
+            return [text]
+    cuts = [n]
+    b = n
+    for ln in range(nlines, 0, -1):
+        b = prev[ln][b]
+        cuts.append(b)
+    cuts.reverse()
+    return [" ".join(words[a:b]) for a, b in zip(cuts, cuts[1:])]
 
 
 def _srt_time(seconds: float) -> str:
@@ -735,13 +826,27 @@ def _zh_units(text: str) -> list[str]:
             cur = ""
     if cur:
         units.append(cur)
-    # very long unit without punctuation: split into halves repeatedly
+    # very long unit without punctuation: split near the middle, but only between
+    # tokens so Latin words and numbers stay whole
     out: list[str] = []
-    for u in units:
-        while sum(_disp_width(c) for c in u) > BI_ZH_WRAP * BI_MAX_LINES:
-            k = len(u) // 2
-            out.append(u[:k])
-            u = u[k:]
+    stack = list(units)
+    while stack:
+        u = stack.pop(0)
+        if _text_width(u) > BI_ZH_WRAP * BI_MAX_LINES:
+            toks = zh_tokens(u)
+            if len(toks) > 1:
+                half = _text_width(u) / 2
+                acc = 0.0
+                k = 1
+                for idx, t in enumerate(toks):
+                    acc += _text_width(t)
+                    if acc >= half:
+                        k = max(1, idx + 1) if acc - half < half - (acc - _text_width(t)) else max(1, idx)
+                        break
+                k = min(max(1, k), len(toks) - 1)
+                stack.insert(0, "".join(toks[k:]))
+                stack.insert(0, "".join(toks[:k]))
+                continue
         out.append(u)
     return [u for u in out if u]
 
