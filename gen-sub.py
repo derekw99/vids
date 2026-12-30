@@ -765,6 +765,153 @@ def bi_lookup_final_end(video: Path, map_path: Path) -> float | None:
     return None
 
 
+# --- Closing slideshow detection (bilingual mode) -------------------------------
+BI_SLIDE_IMAGE_EXT = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp", ".gif")
+BI_SLIDE_MIN_TAIL_S = 3.0     # slideshow must last at least this long
+BI_SLIDE_MAX_TAIL_S = 90.0    # ... and at most this long
+BI_SLIDE_MLT_TOL_S = 0.1      # mlt timeline must match the video duration within this
+
+
+def _mlt_seconds(text: str | None) -> float | None:
+    if text is None:
+        return None
+    parts = [float(x) for x in text.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0.0)
+    return parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def bi_slideshow_from_mlt(video: Path, video_dur: float) -> tuple[float | None, str]:
+    """Start of the closing slideshow from the Shotcut project <stem>.mlt beside the video."""
+    import xml.etree.ElementTree as ET
+
+    mlt = video.with_suffix(".mlt")
+    if not mlt.is_file():
+        return None, f"no {mlt.name}"
+    try:
+        root = ET.parse(mlt).getroot()
+    except ET.ParseError as exc:
+        return None, f"{mlt.name}: cannot parse ({exc})"
+    prof = root.find("profile")
+    if prof is None:
+        return None, f"{mlt.name}: no profile"
+    try:
+        frame = float(prof.get("frame_rate_den", "1")) / float(prof.get("frame_rate_num", "25"))
+    except (TypeError, ValueError, ZeroDivisionError):
+        frame = 0.04
+    tractor = root.find("tractor")
+    if tractor is None:
+        return None, f"{mlt.name}: no tractor"
+    total = (_mlt_seconds(tractor.get("out")) or 0.0) + frame
+    if abs(total - video_dur) > BI_SLIDE_MLT_TOL_S:
+        return None, f"{mlt.name}: timeline {total:.3f}s differs from video {video_dur:.3f}s"
+
+    resources: dict[str, str] = {}
+    for pr in list(root.iter("producer")) + list(root.iter("chain")):
+        resources[pr.get("id")] = next(
+            (x.text or "" for x in pr.findall("property") if x.get("name") == "resource"), ""
+        )
+    playlists = {pl.get("id"): pl for pl in root.iter("playlist")}
+    found: list[float] = []
+    for track in tractor.findall("track"):
+        if track.get("hide") in ("video", "both"):
+            continue
+        pl = playlists.get(track.get("producer"))
+        if pl is None or pl.get("id") in ("main_bin", "background"):
+            continue
+        pos = 0.0
+        items: list[tuple[float, str]] = []
+        for c in pl:
+            if c.tag == "blank":
+                pos += _mlt_seconds(c.get("length")) or 0.0
+            elif c.tag == "entry":
+                res = resources.get(c.get("producer"), "")
+                items.append((pos, res))
+                pos += (_mlt_seconds(c.get("out")) or 0.0) - (_mlt_seconds(c.get("in")) or 0.0) + frame
+            elif c.tag == "transition":
+                return None, f"{mlt.name}: transitions inside playlist {pl.get('id')}"
+        if abs(pos - total) > BI_SLIDE_MLT_TOL_S or len(items) < 2:
+            continue
+        # Trailing run of still images after video clips.
+        k = len(items)
+        while k > 0 and items[k - 1][1].lower().endswith(BI_SLIDE_IMAGE_EXT):
+            k -= 1
+        if k == len(items) or k == 0:
+            continue
+        if items[k - 1][1].lower().endswith(BI_SLIDE_IMAGE_EXT):
+            continue
+        start = items[k][0]
+        tail = total - start
+        if not (BI_SLIDE_MIN_TAIL_S <= tail <= BI_SLIDE_MAX_TAIL_S):
+            continue
+        if start < video_dur * 0.5:
+            continue
+        found.append(start)
+    if not found:
+        return None, f"{mlt.name}: no closing image slideshow found"
+    if max(found) - min(found) > 0.05:
+        return None, f"{mlt.name}: conflicting slideshow starts {found}"
+    return found[0], f"{mlt.name}"
+
+
+def _bi_gray_frames(video: Path, start: float, dur: float, w: int = 192, h: int = 108) -> list[bytes]:
+    res = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start:.3f}", "-i", str(video), "-t", f"{dur:.3f}",
+         "-vf", f"scale={w}:{h},format=gray", "-f", "rawvideo", "-"],
+        capture_output=True, stdin=subprocess.DEVNULL,
+    )
+    buf = res.stdout
+    n = len(buf) // (w * h)
+    return [buf[i * w * h:(i + 1) * w * h] for i in range(n)]
+
+
+def _bi_diff(a: bytes, b: bytes) -> float:
+    return sum(abs(x - y) for x, y in zip(a, b)) / max(1, len(a))
+
+
+def bi_slideshow_from_picture(video: Path, video_dur: float, last_start: float, fps: float = 25.0) -> tuple[float | None, str]:
+    """Conservative picture fallback: a hard cut at/after the final cue, followed by still slides to the end."""
+    s0 = max(0.0, min(last_start - 2.0, video_dur - 120.0))
+    frames = _bi_gray_frames(video, s0, video_dur - s0 + 1.0)
+    if len(frames) < 50:
+        return None, "picture: too few frames decoded"
+    diffs = [_bi_diff(frames[i], frames[i + 1]) for i in range(len(frames) - 1)]
+    times = [s0 + (i + 1) / fps for i in range(len(diffs))]
+    cuts = [i for i, d in enumerate(diffs) if d > 20.0 and times[i] >= last_start - 0.05]
+    if not cuts:
+        return None, "picture: no hard cut after the final cue"
+    first = cuts[0]
+    t_cut = times[first]
+    if t_cut - last_start > 20.0:
+        return None, f"picture: first cut {t_cut:.2f}s is more than 20 s after the final cue"
+    tail = video_dur - t_cut
+    if not (BI_SLIDE_MIN_TAIL_S <= tail <= BI_SLIDE_MAX_TAIL_S):
+        return None, f"picture: tail {tail:.1f}s not a plausible slideshow length"
+    # Every later hard cut must also be a slide change, and frames between cuts must be still.
+    bounds = [first] + [i for i in cuts if i > first] + [len(diffs)]
+    for a, b in zip(bounds, bounds[1:]):
+        seg = diffs[a + 1:b] if b < len(diffs) else diffs[a + 1:]
+        if b - a < int(1.5 * fps) and b != len(diffs):
+            return None, "picture: cuts too close together for slides"
+        if seg and sorted(seg)[len(seg) // 2] > 1.5:
+            return None, "picture: motion between cuts after the candidate"
+    if len(bounds) < 3:
+        return None, "picture: no slide change after the candidate cut"
+    return t_cut, "picture"
+
+
+def bi_detect_slideshow(video: Path, video_dur: float, last_start: float) -> tuple[float | None, str]:
+    t, why = bi_slideshow_from_mlt(video, video_dur)
+    if t is not None:
+        if t < last_start - 0.05:
+            return None, f"{why}: slideshow starts at {t:.3f}s, before the final cue {last_start:.3f}s"
+        return t, why
+    t2, why2 = bi_slideshow_from_picture(video, video_dur, last_start)
+    if t2 is not None:
+        return t2, f"picture fallback ({why})"
+    return None, f"{why}; {why2}"
+
+
 LATIN_RUN_RE = re.compile(r"[A-Za-z0-9]+(?:[.'\u2019\-][A-Za-z0-9]+)*")
 
 
@@ -1391,6 +1538,16 @@ def run_bilingual(args: argparse.Namespace) -> int:
         final_end = bi_lookup_final_end(video, map_path)
         if final_end is not None:
             print(f"  final subtitle end from {map_path}: {final_end:.3f}s", file=sys.stderr)
+    if (final_end is None and getattr(args, "end_at_s", None) is None
+            and not getattr(args, "no_auto_slideshow_end", False)):
+        pre_events, _ = bi_build_events(zh, en, video_dur, args.max_sub_seconds)
+        if pre_events:
+            det, why = bi_detect_slideshow(video, video_dur, pre_events[-1]["start"])
+            if det is not None:
+                final_end = det
+                print(f"  closing slideshow starts at {det:.3f}s ({why}); final subtitle ends there", file=sys.stderr)
+            else:
+                print(f"  closing slideshow not detected ({why}); keeping default final timing", file=sys.stderr)
     events, stats = bi_build_events(zh, en, video_dur, args.max_sub_seconds, getattr(args, "end_at_s", None), final_end)
     if final_end is not None and events:
         print(f"  final subtitle ends at {events[-1]['end']:.3f}s ({stats['final_rule']})", file=sys.stderr)
@@ -1585,6 +1742,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=Path,
         default=None,
         help=f"Bilingual mode: TSV map of final subtitle ends (default {BI_FINAL_ENDS_FILE}).",
+    )
+    parser.add_argument(
+        "--no-auto-slideshow-end",
+        action="store_true",
+        help="Bilingual mode: do not detect the closing slideshow start (from the .mlt or the picture) to end the final subtitle.",
     )
     parser.add_argument(
         "--no-final-ends-file",
