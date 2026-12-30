@@ -475,6 +475,8 @@ BI_SILENCE_CAP_S = 12.0  # longest a cue lingers into a gap longer than BI_HOLD_
 BI_MIN_SHOW_S = 1.0      # try to keep a cue up at least this long
 BI_FINAL_MIN_S = 3.0     # final cue with no trailing blank: at least this long (short phrase)
 BI_FINAL_MAX_S = 12.0    # final cue with no trailing blank: at most this long
+BI_FINAL_END_MIN_S = 1.5  # explicit final end: keep the final cue at least this long
+BI_FINAL_ENDS_FILE = Path.home() / ".vid-render-queue" / "final-ends.tsv"
 BI_GAP_S = 0.08          # tiny gap before the next cue when extending a short one
 ASS_FONT_CANDIDATES = [
     ("PingFang SC", None),
@@ -584,6 +586,7 @@ def bi_build_events(
     video_dur: float,
     max_seconds: float | None,
     end_at: float | None = None,
+    final_end: float | None = None,
 ) -> tuple[list[dict], dict]:
     """Pair cues, drop blank ones, merge same-timestamp duplicates, compute end times."""
     stats = {"total": len(zh), "blank": 0, "merged_duplicates": 0, "extended_short": 0,
@@ -717,8 +720,49 @@ def bi_build_events(
             kept.append(ev)
         stats["end_at_dropped"] = len(events) - len(kept)
         events = kept
+    # (e) Explicit final end (scene cut to the closing slideshow): the final cue ends
+    #     exactly there, overriding the trailing-blank and text-length rules, at most
+    #     BI_FINAL_MAX_S after its start, but at least BI_FINAL_END_MIN_S after its start.
+    #     No cue is dropped.
+    if final_end is not None and events:
+        ev = events[-1]
+        start = ev["start"]
+        end = min(final_end, start + BI_FINAL_MAX_S)
+        end = max(end, start + BI_FINAL_END_MIN_S)
+        if video_dur > start:
+            end = min(end, max(video_dur, start + BI_FINAL_END_MIN_S))
+        ev["end"] = end
+        stats["final_rule"] = f"explicit final end {final_end:.3f}s"
     stats["shown"] = len(events)
     return events, stats
+
+
+def bi_parse_time(text: str) -> float | None:
+    m = re.fullmatch(r"(?:(\d+):)?(\d{1,2}):(\d{2}(?:\.\d+)?)", text.strip())
+    if not m:
+        return None
+    return int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+
+
+def bi_lookup_final_end(video: Path, map_path: Path) -> float | None:
+    """Find the video's final-subtitle end in a TSV map: '<folder>/<stem>' <TAB> 'HH:MM:SS.sss'."""
+    if not map_path.is_file():
+        return None
+    key = f"{video.parent.name}/{video.stem}"
+    for raw in map_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t") if "\t" in line else line.rsplit(None, 1)
+        if len(parts) != 2:
+            continue
+        name, value = parts[0].strip(), parts[1].strip()
+        if name == key or name == video.stem:
+            t = bi_parse_time(value)
+            if t is None:
+                print(f"  warning: bad final end {value!r} for {name} in {map_path}; ignored", file=sys.stderr)
+            return t
+    return None
 
 
 LATIN_RUN_RE = re.compile(r"[A-Za-z0-9]+(?:[.'\u2019\-][A-Za-z0-9]+)*")
@@ -1341,7 +1385,15 @@ def run_bilingual(args: argparse.Namespace) -> int:
     en = bi_parse(en_path)
     bi_check_alignment(zh, en, zh_path, en_path)
     width, height, video_dur = bi_probe_video(video)
-    events, stats = bi_build_events(zh, en, video_dur, args.max_sub_seconds, getattr(args, "end_at_s", None))
+    final_end = getattr(args, "final_end_s", None)
+    if final_end is None and not getattr(args, "no_final_ends_file", False):
+        map_path = args.final_ends_file.expanduser() if getattr(args, "final_ends_file", None) else BI_FINAL_ENDS_FILE
+        final_end = bi_lookup_final_end(video, map_path)
+        if final_end is not None:
+            print(f"  final subtitle end from {map_path}: {final_end:.3f}s", file=sys.stderr)
+    events, stats = bi_build_events(zh, en, video_dur, args.max_sub_seconds, getattr(args, "end_at_s", None), final_end)
+    if final_end is not None and events:
+        print(f"  final subtitle ends at {events[-1]['end']:.3f}s ({stats['final_rule']})", file=sys.stderr)
     if not events:
         tr.die("No non-blank cues to show.")
     if events[0]["start"] > video_dur + 0.5:
@@ -1522,6 +1574,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         metavar="HH:MM:SS",
         help="Bilingual mode: no subtitle is shown after this time (e.g. where a closing slideshow starts).",
     )
+    parser.add_argument(
+        "--final-end",
+        default=None,
+        metavar="HH:MM:SS.sss",
+        help="Bilingual mode: end the final subtitle at this time (e.g. the cut to the closing slideshow). Overrides the final-ends map.",
+    )
+    parser.add_argument(
+        "--final-ends-file",
+        type=Path,
+        default=None,
+        help=f"Bilingual mode: TSV map of final subtitle ends (default {BI_FINAL_ENDS_FILE}).",
+    )
+    parser.add_argument(
+        "--no-final-ends-file",
+        action="store_true",
+        help="Bilingual mode: do not read the final-ends map.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1529,6 +1598,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
     if args.max_sub_seconds is None and not (args.zh or args.en):
         args.max_sub_seconds = SUB_MAX_S
+    args.final_end_s = None
+    if getattr(args, "final_end", None) is not None:
+        if not (args.zh or args.en):
+            tr.die("--final-end is only supported in bilingual mode (--zh/--en).")
+        args.final_end_s = bi_parse_time(args.final_end)
+        if args.final_end_s is None:
+            tr.die(f"Bad --final-end value {args.final_end!r}; use HH:MM:SS.sss or MM:SS.")
     args.end_at_s = None
     if args.end_at is not None:
         if not (args.zh or args.en):

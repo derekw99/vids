@@ -258,6 +258,7 @@ Look and timing:
 - Two cues with the same timestamp are merged into one subtitle, in both languages.
 - Blank cues as end markers: if the final subtitle is followed by a blank cue, it ends at that blank cue's time when the blank comes before its normal end (it stays up at least 1 s). A mid-lecture subtitle whose next cue is blank also ends at that blank, but only when the blank is followed by a long gap (more than 20 s until the next subtitle); other mid-lecture cues are unchanged.
 - The final subtitle with no usable trailing blank stays up for a time based on its text length: about 3 s for a short phrase such as 再见。, longer for long text, at most 12 s. This keeps it from covering a closing slideshow.
+- Explicit final end at the cut to the closing slideshow: in bilingual mode gen-sub.py reads `~/.vid-render-queue/final-ends.tsv` (lines `<folder>/<stem>` TAB `HH:MM:SS.sss`, `#` comments allowed) and, if the lecture is listed, ends the final subtitle exactly at that time. This overrides the trailing-blank and text-length rules, is capped at 12 s after the final cue starts, and keeps the final subtitle up at least 1.5 s (a slight overlap with the slideshow is allowed). No cue is dropped. `--final-end HH:MM:SS.sss` sets it for one run, `--final-ends-file PATH` uses another map, and `--no-final-ends-file` ignores the map. The map is re-read on every run, so entries can be added while a queue is running; a lecture already rendering is not affected.
 - `--end-at HH:MM:SS` (bilingual mode) caps the end of every subtitle at that time and drops subtitles that start later, for example `--end-at 01:01:33` where a closing slideshow starts.
 - Each subtitle stays up until the next one starts, so a sentence that is still being spoken is not cut off. Only before a gap longer than 20 s (a pause, or the end of the video) is it capped, at 12 s by default.
 - Video is re-encoded with `h264_videotoolbox` at 1.15x the source video bitrate (about 3.7x realtime on this Intel i9, so roughly 25-30 minutes for a 1.5-hour lecture). Audio is stream-copied.
@@ -276,6 +277,7 @@ Options for reviewing position and size:
 --srt-only            # only write the .srt sidecars
 --clip-seconds 60     # render only the first 60 s, for a quick style check
 --end-at 01:01:33     # no subtitle after this time (e.g. closing slideshow)
+--final-end 01:40:34.080  # end the final subtitle at the cut to the closing slideshow
 -o /path/out.mp4      # different output name
 ```
 
