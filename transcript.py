@@ -411,6 +411,11 @@ def accent_normalize_syllable(syl: str, pairs: set[str]) -> str:
 
 def load_hints(infile: Path, md_arg: Path | None) -> TranscriptHints | None:
     path = md_arg.expanduser().resolve() if md_arg else sidecar_md_path(infile)
+    if not path.exists() and md_arg is None:
+        # e.g. 'lecture_trans-revised.txt' -> 'lecture.md'
+        alt = find_sidecar_md(infile)
+        if alt is not None:
+            path = alt
     if not path.exists():
         if md_arg is not None:
             die(f"Metadata file not found: {path}")
@@ -556,7 +561,15 @@ def apply_pinyin_glossary(
 ) -> str:
     """Replace same-length spans whose pinyin is the glossary term (or 1–2 off).
 
-    Catches ASR homophones: 撞输/状书 -> 篆书, 比化 -> 笔画, 用比 -> 用笔.
+    Catches ASR homophones: 比化 -> 笔画, 用比 -> 用笔.
+
+    Tightened (VID feedback): two-character terms only replace a span whose
+    pinyin is identical, tones included. The old 1-edit tolerance on pinyin
+    rewrote correct ordinary words (所以画 -> 所笔画, 可以 -> 可笔, 几笔 -> 起笔,
+    说法 -> 书法, 或者 -> 画者, 树形出来 -> 树行书来). Longer terms keep a tolerance
+    of 2, but only when the span shares at least one character with the term.
+    Spans that are not all Han characters are never replaced. A missed
+    correction is preferred over corrupting correct text.
     With accent_pairs (from the .md Accent: line), sounds the speaker merges
     (zh/z, ch/c, sh/s, -n/-ng, ...) are folded before comparing: a span whose
     folded pinyin equals the term's folded pinyin (same tones) also matches,
@@ -574,9 +587,17 @@ def apply_pinyin_glossary(
         return text
     glossary.sort(key=len, reverse=True)
 
-    def max_dist(term: str) -> int:
-        # 2-char: dist 1 (撞输~篆书) but not 2 (对比≠落笔).
-        return 1 if len(term) <= 2 else 2
+    def close_enough(window: str, term: str, win_py: str, target_py: str) -> bool:
+        if not (_HAN_ONLY_RE.match(window) and _HAN_ONLY_RE.match(term)):
+            return False
+        if win_py == target_py:
+            return True  # exact homophone, e.g. 比化 -> 笔画
+        if len(term) <= 2:
+            return False
+        # 3+ chars: near pinyin only if the span shares a character with the term.
+        if not set(window) & set(term):
+            return False
+        return _levenshtein(win_py, target_py) <= 2
 
     def fix_body(body: str) -> str:
         chars = list(body)
@@ -592,7 +613,7 @@ def apply_pinyin_glossary(
                     i += 1
                     continue
                 window = "".join(chars[i : i + n])
-                if window == term:
+                if window == term or window in REAL_WORD_SPANS:
                     for j in range(n):
                         used[i + j] = True
                     i += n
@@ -602,7 +623,10 @@ def apply_pinyin_glossary(
                     i += 1
                     continue
                 accent_hit = bool(pairs) and _pinyin_join(window, pairs) == py_fold.get(term)
-                if accent_hit or _levenshtein(win_py, target_py) <= max_dist(term):
+                if not (_HAN_ONLY_RE.match(window) and _HAN_ONLY_RE.match(term)):
+                    i += 1
+                    continue
+                if accent_hit or close_enough(window, term, win_py, target_py):
                     chars[i : i + n] = list(term)
                     for j in range(n):
                         used[i + j] = True
@@ -655,6 +679,8 @@ def apply_char_confusions(text: str, terms: list[str]) -> str:
                 ("日开始", "字开始"),
             ]
         )
+    # 比划 (gesture) is a real word; never turn it into 笔划/笔画.
+    replacements = [(w, r) for w, r in replacements if w not in REAL_WORD_SPANS]
     # Longest first so 这几个日 wins over 几个日.
     replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
     out_lines: list[str] = []
@@ -714,7 +740,7 @@ def apply_glossary(text: str, terms: list[str]) -> str:
                     i += 1
                     continue
                 window = "".join(chars[i : i + n])
-                if window == term:
+                if window == term or window in REAL_WORD_SPANS:
                     for j in range(n):
                         used[i + j] = True
                     i += n
@@ -744,6 +770,8 @@ def apply_glossary(text: str, terms: list[str]) -> str:
 
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_HAN_ONLY_RE = re.compile(r"^[\u4e00-\u9fff]+$")
+REAL_WORD_SPANS = {"比划"}  # real words that must not be "corrected"
 _KANA_HANGUL_RE = re.compile(r"[\u3040-\u30ff\uac00-\ud7af]")
 
 
@@ -774,9 +802,16 @@ def polish_transcript(
     if hints is None:
         return text
     terms = correction_terms(hints)
+    # Hide real words such as 比划 from every correction pass (e.g. 用比划
+    # contains 用比, which would otherwise become 用笔划).
+    masks = {w: chr(0xE000 + k) for k, w in enumerate(sorted(REAL_WORD_SPANS))}
+    for w, m in masks.items():
+        text = text.replace(w, m)
     text = apply_char_confusions(text, terms)
     text = apply_glossary(text, terms)
     text = apply_pinyin_glossary(text, terms, hints.accent_pairs)
+    for w, m in masks.items():
+        text = text.replace(m, w)
     return text
 
 
@@ -1252,12 +1287,19 @@ def apply_chunk_offset(cues: list[Cue], offset_sec: float) -> list[Cue]:
     return cues
 
 
+_TRANS_SUFFIX_RE = re.compile(r"[_-]trans(?:[-_ ][^/]*)?$", re.IGNORECASE)
+
+
 def transcript_base_stem(path: Path) -> str:
-    """'lecture_trans-en.txt' / 'lecture_trans.txt' -> 'lecture'."""
+    """'lecture_trans-en.txt' / 'lecture_trans.txt' -> 'lecture'.
+
+    Also strips any '_trans-*' variant: _trans-revised, _trans-paraformer,
+    _trans-revised-en-ai, _trans_cx, '_trans copy', ...
+    """
     stem = path.stem
-    for end in ("_trans-en", "-trans-en", "_trans_en", "-trans_en", "_trans", "-trans"):
-        if stem.endswith(end):
-            return stem[: -len(end)]
+    m = _TRANS_SUFFIX_RE.search(stem)
+    if m and m.start() > 0:
+        return stem[: m.start()]
     if stem.endswith(("-en", "_en")):
         return stem[:-3]
     return stem
@@ -1757,11 +1799,43 @@ def transcribe_grok_stt(
     return raw + "\n"
 
 
+# Domain hotwords for Chinese painting lectures. Paraformer only: they bias
+# decoding and are never used by the fuzzy glossary replacement.
+PAINTING_HOTWORDS = [
+    "皴法",
+    "皴擦点染",
+    "赭石",
+    "钛白",
+    "花青",
+    "藤黄",
+    "酞青蓝",
+    "树冠",
+    "焦墨",
+    "渴笔",
+    "没骨",
+    "中锋",
+]
+
+
+def is_painting_lecture(hints: TranscriptHints | None) -> bool:
+    if hints is None:
+        return False
+    blob = " ".join(
+        x for x in (hints.topic, *hints.keywords, *hints.common_words) if x
+    )
+    return any(k in blob for k in ("中国画", "Chinese Painting", "山水", "花鸟", "painting"))
+
+
 def funasr_hotwords(hints: TranscriptHints | None) -> str:
-    """Space-separated hotwords for Paraformer: .md keywords + common words + topic terms."""
+    """Space-separated hotwords for Paraformer: .md keywords + common words + topic terms.
+
+    Chinese painting lectures also get PAINTING_HOTWORDS.
+    """
     if hints is None:
         return ""
     terms = [*hints.keywords, *hints.common_words, *correction_terms(hints)]
+    if is_painting_lecture(hints):
+        terms = [*terms, *PAINTING_HOTWORDS]
     seen: list[str] = []
     for term in terms:
         # "山水-龚贤笔法" -> "山水", "龚贤笔法": hotwords must be single phrases.

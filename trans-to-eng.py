@@ -35,6 +35,12 @@ KEYWORD_EN = {
 
 TOKEN_RE = re.compile(r"⟦\s*KW\s*(\d+)\s*⟧", re.I)
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+# Keep request URLs well under common 4-8 KB limits. Chinese text is ~9 URL
+# chars per character, so the old 1,200-character batches made ~10,000-char
+# URLs and failed with HTTP 414.
+MAX_URL_CHARS = 1800
+GOOGLE_URL = "https://translate.google.com/m?"
+MYMEMORY_URL = "https://api.mymemory.translated.net/get?"
 
 
 def load_keywords(md_path: Path | None) -> list[str]:
@@ -56,11 +62,21 @@ def http_get(url: str, timeout: float = 25.0) -> str:
         return resp.read().decode("utf-8", "replace")
 
 
+def google_url(text: str, sl: str = "zh-CN", tl: str = "en") -> str:
+    return GOOGLE_URL + urllib.parse.urlencode({"sl": sl, "tl": tl, "q": text})
+
+
+def mymemory_url(text: str, sl: str = "zh-CN", tl: str = "en") -> str:
+    return MYMEMORY_URL + urllib.parse.urlencode({"q": text, "langpair": f"{sl}|{tl}"})
+
+
+def request_url_length(text: str) -> int:
+    """Length of the longer request URL (Google or MyMemory) for this text."""
+    return max(len(google_url(text)), len(mymemory_url(text)))
+
+
 def translate_google_mobile(text: str, sl: str = "zh-CN", tl: str = "en") -> str:
-    url = (
-        "https://translate.google.com/m?"
-        + urllib.parse.urlencode({"sl": sl, "tl": tl, "q": text})
-    )
+    url = google_url(text, sl, tl)
     page = http_get(url)
     match = re.search(
         r'class="result-container">(.*?)</div>', page, flags=re.S
@@ -71,15 +87,20 @@ def translate_google_mobile(text: str, sl: str = "zh-CN", tl: str = "en") -> str
 
 
 def translate_mymemory(text: str, sl: str = "zh-CN", tl: str = "en") -> str:
-    url = (
-        "https://api.mymemory.translated.net/get?"
-        + urllib.parse.urlencode({"q": text, "langpair": f"{sl}|{tl}"})
-    )
-    data = json.loads(http_get(url))
+    data = json.loads(http_get(mymemory_url(text, sl, tl)))
+    status = data.get("responseStatus")
+    details = str(data.get("responseDetails") or "")
     out = (data.get("responseData") or {}).get("translatedText") or ""
     out = html.unescape(out).strip()
+    # Quota errors arrive as HTTP 200 with a warning inside translatedText.
+    if data.get("quotaFinished") or str(status) != "200":
+        raise RuntimeError(
+            f"MyMemory error (status {status}, quotaFinished={data.get('quotaFinished')}): {details[:120] or out[:120]}"
+        )
     if not out:
         raise RuntimeError("MyMemory returned an empty translation")
+    if "MYMEMORY WARNING" in out.upper() or "QUERY LENGTH LIMIT" in out.upper():
+        raise RuntimeError(f"MyMemory warning instead of a translation: {out[:120]}")
     return out
 
 
@@ -90,15 +111,26 @@ def translate_text(text: str) -> str:
     if not re.search(r"[\u4e00-\u9fff]", text):
         return text
     last_err: Exception | None = None
-    for attempt, fn in enumerate(
-        (translate_google_mobile, translate_google_mobile, translate_mymemory)
+    for attempt, (fn, backend) in enumerate(
+        (
+            (translate_google_mobile, "google"),
+            (translate_google_mobile, "google"),
+            (translate_mymemory, "mymemory"),
+        )
     ):
         try:
-            return fn(text)
+            out = fn(text)
+            _BACKEND_COUNTS[backend] = _BACKEND_COUNTS.get(backend, 0) + 1
+            if backend != "google":
+                print(f"    (translated via {backend})", file=sys.stderr)
+            return out
         except Exception as exc:
             last_err = exc
             time.sleep(0.6 * (attempt + 1))
     raise RuntimeError(f"Translation failed: {last_err}")
+
+
+_BACKEND_COUNTS: dict[str, int] = {}
 
 
 def translate_keyword(zh: str, cache: dict[str, str]) -> str:
@@ -216,17 +248,18 @@ def translate_lines(
             time.sleep(0.15)
 
     batch: list[int] = []
-    chars = 0
     for i in plain_idx:
-        extra = len(lines[i]) + 1
-        if batch and chars + extra > 1200:
-            flush(batch)
-            time.sleep(0.2)
-            batch = []
-            chars = 0
+        if batch:
+            candidate = "\n".join(simplify(lines[j]) for j in [*batch, i])
+            if request_url_length(candidate) > MAX_URL_CHARS:
+                flush(batch)
+                time.sleep(0.2)
+                batch = []
         batch.append(i)
-        chars += extra
     flush(batch)
+    if _BACKEND_COUNTS:
+        summary = ", ".join(f"{k}: {v}" for k, v in sorted(_BACKEND_COUNTS.items()))
+        print(f"  translation requests by backend: {summary}", file=sys.stderr)
     return [item if item is not None else lines[i] for i, item in enumerate(out)]
 
 
