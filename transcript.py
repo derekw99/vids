@@ -173,6 +173,10 @@ HINT_KEY_ALIASES = {
     "accent": "accent",
     "口音": "accent",
     "方言": "accent",
+    "hotwords": "hotwords",
+    "hotword": "hotwords",
+    "热词": "hotwords",
+    "熱詞": "hotwords",
 }
 
 
@@ -235,6 +239,10 @@ class TranscriptHints:
     accent: str | None = None
     # Pinyin pairs the speaker tends to merge, e.g. {"zh-z", "ch-c", "sh-s", "n-ng"}.
     accent_pairs: set[str] = field(default_factory=set)
+    # "Hotwords:" line: Paraformer hotwords only, never used for glossary replacement.
+    hotwords: list[str] = field(default_factory=list)
+    # Shared common-terms.md that was merged in, if any.
+    common_source: Path | None = None
 
     def glossary_terms(self) -> list[str]:
         seen: set[str] = set()
@@ -340,6 +348,8 @@ def parse_hints(md_path: Path) -> TranscriptHints:
         elif field_name == "accent":
             hints.accent = value
             hints.accent_pairs = interpret_accent(value)
+        elif field_name == "hotwords":
+            hints.hotwords = split_terms(value)
     return hints
 
 
@@ -409,7 +419,9 @@ def accent_normalize_syllable(syl: str, pairs: set[str]) -> str:
     return syl + tone
 
 
-def load_hints(infile: Path, md_arg: Path | None) -> TranscriptHints | None:
+def load_hints(
+    infile: Path, md_arg: Path | None, common_arg: Path | None = None
+) -> TranscriptHints | None:
     path = md_arg.expanduser().resolve() if md_arg else sidecar_md_path(infile)
     if not path.exists() and md_arg is None:
         # e.g. 'lecture_trans-revised.txt' -> 'lecture.md'
@@ -437,6 +449,57 @@ def load_hints(infile: Path, md_arg: Path | None) -> TranscriptHints | None:
     if hints.accent:
         pairs = ", ".join(sorted(hints.accent_pairs)) or "no known pairs"
         print(f"  accent: {hints.accent} -> tolerant pinyin: {pairs}", file=sys.stderr)
+    common_path = find_common_terms_md(infile, common_arg)
+    if common_path is not None and common_path != path.resolve():
+        merge_common_hints(hints, parse_hints(common_path))
+        print(f"Merged shared terms: {common_path}", file=sys.stderr)
+        if hints.common_words:
+            print(f"  common words (merged): {', '.join(hints.common_words)}", file=sys.stderr)
+        if hints.hotwords:
+            print(f"  hotwords (merged): {', '.join(hints.hotwords)}", file=sys.stderr)
+    elif hints.hotwords:
+        print(f"  hotwords: {', '.join(hints.hotwords)}", file=sys.stderr)
+    return hints
+
+
+COMMON_TERMS_NAME = "common-terms.md"
+
+
+def find_common_terms_md(infile: Path, override: Path | None = None) -> Path | None:
+    """Shared terms file: --common-md PATH, else common-terms.md in the lecture root
+    (the parent of the lecture folder that holds infile)."""
+    if override is not None:
+        path = override.expanduser().resolve()
+        if not path.is_file():
+            die(f"Shared terms file not found: {path}")
+        return path
+    candidate = infile.resolve().parent.parent / COMMON_TERMS_NAME
+    return candidate if candidate.is_file() else None
+
+
+def merge_common_hints(hints: TranscriptHints, common: TranscriptHints) -> TranscriptHints:
+    """Merge shared common-terms.md into the lecture's hints.
+
+    Lecture settings win for language, topic and accent. Term lists are combined
+    and deduplicated, lecture terms first. Hotwords stay hotword-only.
+    """
+    hints.common_source = common.source
+    if not hints.language_label and common.language_label:
+        hints.language_label = common.language_label
+        hints.language_code = common.language_code
+        hints.script = common.script
+    elif hints.language_label and not hints.script and common.script and (
+        hints.language_code == common.language_code
+    ):
+        hints.script = common.script
+    if not hints.topic and common.topic:
+        hints.topic = common.topic
+    if not hints.accent and common.accent:
+        hints.accent = common.accent
+        hints.accent_pairs = set(common.accent_pairs)
+    hints.keywords = list(dict.fromkeys([*hints.keywords, *common.keywords]))
+    hints.common_words = list(dict.fromkeys([*hints.common_words, *common.common_words]))
+    hints.hotwords = list(dict.fromkeys([*hints.hotwords, *common.hotwords]))
     return hints
 
 
@@ -1834,7 +1897,11 @@ def funasr_hotwords(hints: TranscriptHints | None) -> str:
     if hints is None:
         return ""
     terms = [*hints.keywords, *hints.common_words, *correction_terms(hints)]
-    if is_painting_lecture(hints):
+    if hints.hotwords:
+        # Hotwords from the .md files (e.g. shared common-terms.md).
+        terms = [*terms, *hints.hotwords]
+    elif hints.common_source is None and is_painting_lecture(hints):
+        # No shared file: built-in painting hotwords, as before.
         terms = [*terms, *PAINTING_HOTWORDS]
     seen: list[str] = []
     for term in terms:
@@ -1979,6 +2046,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Sidecar metadata markdown (default: infile.md next to the video).",
     )
     parser.add_argument(
+        "--common-md",
+        type=Path,
+        default=None,
+        help=(
+            "Shared terms file merged with the lecture .md "
+            "(default: common-terms.md in the lecture root, if it exists)."
+        ),
+    )
+    parser.add_argument(
         "--force-asr",
         action="store_true",
         help="Ignore embedded subtitles and always transcribe audio.",
@@ -2021,7 +2097,7 @@ def main(argv: list[str] | None = None) -> int:
     ffprobe = which_or_die("ffprobe", "Install it with: brew install ffmpeg")
 
     outfile = output_path_for(infile)
-    hints = load_hints(infile, args.md)
+    hints = load_hints(infile, args.md, args.common_md)
     language = args.language or (hints.language_code if hints else None)
     prompt = build_initial_prompt(hints)
 

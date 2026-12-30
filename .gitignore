@@ -22,3 +22,19 @@ temp/
 *.m4a
 *.aac
 .env
+
+# Media files (video, audio, images), any letter case: never sync to GitHub
+*.[mM][pP]4
+*.[mM][oO][vV]
+*.[mM][kK][vV]
+*.[mM]4[aA]
+*.[mM][pP]3
+*.[wW][aA][vV]
+*.[aA][aA][cC]
+*.[fF][lL][aA][cC]
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[hH][eE][iI][cC]
+*.[gG][iI][fF]
+*.[wW][eE][bB][pP]

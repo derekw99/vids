@@ -54,6 +54,12 @@ MD_TEMPLATE = (
     "common words: 笔，墨，书法，字，山水，花鸟，笔墨，用笔\n"
     "Keywords: {keywords}\n"
 )
+# Used when the lecture root has common-terms.md: common terms live there.
+MD_TEMPLATE_SHARED = (
+    "Language: Simplified Chinese\n"
+    "Topic: Chinese Painting 中国画\n"
+    "Keywords: {keywords}\n"
+)
 
 SF_DATALESS = getattr(stat, "SF_DATALESS", 0x40000000)  # macOS online-only file
 
@@ -129,7 +135,9 @@ def lesson_folders(root: Path) -> list[Path]:
 
 
 def md_text_for(video: Path) -> str:
-    return MD_TEMPLATE.format(keywords=keyword_from_name(video.stem))
+    shared = video.parent.parent / "common-terms.md"
+    template = MD_TEMPLATE_SHARED if shared.is_file() else MD_TEMPLATE
+    return template.format(keywords=keyword_from_name(video.stem))
 
 
 def transcript_cmd(video: Path, md: Path, args: argparse.Namespace) -> list[str]:
