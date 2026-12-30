@@ -20,6 +20,13 @@ Each subtitle stays up for its own end time ([start --> end] cues) or a
 reading-speed estimate, capped by --max-sub-seconds and the next cue, so it
 does not linger through long silences.
 
+Bilingual mode (Chinese above English, original audio kept, no TTS):
+    python3 gen-sub.py infile.mp4 --zh chinese.txt --en english.txt
+writes infile_sub-zh-en.mp4 plus infile_sub-zh-en.zh.srt, .en.srt and
+.bilingual.srt. The two transcripts must have the same [HH:MM:SS] cues;
+blank cues are skipped. Existing outputs are not overwritten unless
+--overwrite is given, and the input video is never modified.
+
 Note: existing output .mp4/.srt files are overwritten without asking.
 """
 
@@ -360,6 +367,7 @@ def render_video(
     )
     cmd = [
         "ffmpeg",
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
@@ -416,7 +424,7 @@ def render_video(
         else:
             cmd += ["-an"]
     cmd.append(str(outfile))
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if result.returncode != 0:
         # Retry without a named font if libass cannot find PingFang SC.
         vf_plain = (
@@ -424,7 +432,7 @@ def render_video(
             ":force_style='Alignment=2,FontSize=22,Outline=2,Shadow=0,MarginV=40'"
         )
         cmd[cmd.index("-vf") + 1] = vf_plain
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if result.returncode != 0:
         tr.die(f"ffmpeg subtitle burn-in failed:\n{result.stderr}")
 
@@ -450,6 +458,652 @@ def load_keyword_map(md_path: Path | None) -> tuple[list[str], dict[str, str]]:
     return keywords, kw_en
 
 
+# ---------------------------------------------------------------------------
+# Bilingual mode: --zh CHINESE.txt --en ENGLISH.txt
+# Burns Chinese (top) and English (bottom) into a new MP4 and keeps the
+# original audio (stream copy). Writes zh / en / bilingual .srt sidecars.
+# ---------------------------------------------------------------------------
+
+BI_SUFFIX = "_sub-zh-en"
+BI_ZH_WRAP = 24          # max display width units per Chinese line (CJK char = 1), zh size 100
+BI_EN_WRAP = 46          # max characters per English line, en size 80
+BI_MAX_LINES = 2         # lines per language per block; longer cues are split into sequential chunks
+BI_CHUNK_MIN_S = 1.0     # do not split a cue into pieces shorter than this
+BI_HOLD_MAX_S = 20.0     # hold a cue until the next one unless the gap is longer than this
+BI_SILENCE_CAP_S = 12.0  # longest a cue lingers into a gap longer than BI_HOLD_MAX_S
+BI_MIN_SHOW_S = 1.0      # try to keep a cue up at least this long
+BI_GAP_S = 0.08          # tiny gap before the next cue when extending a short one
+ASS_FONT_CANDIDATES = [
+    ("PingFang SC", None),
+    ("Hiragino Sans GB", "/System/Library/Fonts/Hiragino Sans GB.ttc"),
+    ("Heiti SC", "/System/Library/Fonts/STHeiti Medium.ttc"),
+    ("Arial Unicode MS", "/Library/Fonts/Arial Unicode.ttf"),
+]
+
+BI_TS_RE = re.compile(
+    r"^\[(\d{1,2}):(\d{2}):(\d{2})(?:[.,](\d{1,3}))?"
+    r"(?:\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})(?:[.,](\d{1,3}))?)?\]\s?(.*)$"
+)
+
+
+def _bi_seconds(h: str, m: str, s: str, frac: str | None) -> float:
+    value = int(h) * 3600 + int(m) * 60 + int(s)
+    if frac:
+        value += int(frac) / (10 ** len(frac))
+    return float(value)
+
+
+def bi_parse(path: Path) -> list[tuple[float, float | None, str, int]]:
+    """Parse '[HH:MM:SS] text' lines, keeping blank cues. Returns (start, end, text, lineno)."""
+    cues: list[tuple[float, float | None, str, int]] = []
+    bad: list[str] = []
+    text = path.read_text(encoding="utf-8-sig")
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        m = BI_TS_RE.match(line)
+        if not m:
+            if cues and not line.startswith("["):
+                # continuation line: append to the previous cue
+                s, e, t, ln = cues[-1]
+                cues[-1] = (s, e, (t + " " + line).strip(), ln)
+            else:
+                bad.append(f"  line {lineno}: {raw}")
+            continue
+        start = _bi_seconds(m.group(1), m.group(2), m.group(3), m.group(4))
+        end = _bi_seconds(m.group(5), m.group(6), m.group(7), m.group(8)) if m.group(5) else None
+        cues.append((start, end, m.group(9).strip(), lineno))
+    if bad:
+        tr.die(f"{path.name}: {len(bad)} line(s) without a [HH:MM:SS] timestamp:\n" + "\n".join(bad[:10]))
+    if not cues:
+        tr.die(f"No timestamped cues in {path}")
+    return cues
+
+
+def bi_check_alignment(
+    zh: list[tuple[float, float | None, str, int]],
+    en: list[tuple[float, float | None, str, int]],
+    zh_path: Path,
+    en_path: Path,
+) -> None:
+    problems: list[str] = []
+    if len(zh) != len(en):
+        problems.append(f"cue counts differ: {zh_path.name} has {len(zh)}, {en_path.name} has {len(en)}")
+    for i, (a, b) in enumerate(zip(zh, en), start=1):
+        if abs(a[0] - b[0]) > 0.001:
+            problems.append(
+                f"cue {i}: {zh_path.name} line {a[3]} [{tr.format_timestamp(a[0])}] vs "
+                f"{en_path.name} line {b[3]} [{tr.format_timestamp(b[0])}]"
+            )
+            if len(problems) >= 10:
+                break
+    for name, cues in ((zh_path.name, zh), (en_path.name, en)):
+        for i in range(1, len(cues)):
+            if cues[i][0] < cues[i - 1][0] - 0.001:
+                problems.append(
+                    f"{name}: cue {i + 1} (line {cues[i][3]}) goes back in time: "
+                    f"[{tr.format_timestamp(cues[i - 1][0])}] -> [{tr.format_timestamp(cues[i][0])}]"
+                )
+                break
+    if problems:
+        tr.die("Chinese and English transcripts do not align:\n  " + "\n  ".join(problems))
+    one_sided = [i for i, (a, b) in enumerate(zip(zh, en), start=1) if bool(a[2]) != bool(b[2])]
+    if one_sided:
+        print(
+            f"  warning: {len(one_sided)} cue(s) blank in only one language (kept): "
+            + ", ".join(map(str, one_sided[:10])),
+            file=sys.stderr,
+        )
+
+
+def _join_zh(a: str, b: str) -> str:
+    if not a:
+        return b
+    if not b:
+        return a
+    if a[-1].isascii() and a[-1].isalnum() and b[0].isascii() and b[0].isalnum():
+        return a + " " + b
+    return a + b
+
+
+def _join_en(a: str, b: str) -> str:
+    if not a:
+        return b
+    if not b:
+        return a
+    return a + " " + b
+
+
+def bi_build_events(
+    zh: list[tuple[float, float | None, str, int]],
+    en: list[tuple[float, float | None, str, int]],
+    video_dur: float,
+    max_seconds: float | None,
+) -> tuple[list[dict], dict]:
+    """Pair cues, drop blank ones, merge same-timestamp duplicates, compute end times."""
+    stats = {"total": len(zh), "blank": 0, "merged_duplicates": 0, "extended_short": 0}
+    events: list[dict] = []
+    # Timeline of every cue start (blank included) so a blank cue can end the previous subtitle.
+    all_starts = [c[0] for c in zh]
+    n = len(zh)
+    for i in range(n):
+        z, e = zh[i][2], en[i][2]
+        if not z and not e:
+            stats["blank"] += 1
+            continue
+        start = zh[i][0]
+        # next cue start after this one (blank or not), and next non-blank cue start
+        next_any = all_starts[i + 1] if i + 1 < n else video_dur
+        next_text = video_dur
+        for j in range(i + 1, n):
+            if zh[j][2] or en[j][2]:
+                next_text = zh[j][0]
+                break
+        explicit_end = zh[i][1] if zh[i][1] is not None else en[i][1]
+        if events and abs(events[-1]["start"] - start) < 0.001:
+            prev = events[-1]
+            prev["zh"] = _join_zh(prev["zh"], z)
+            prev["en"] = _join_en(prev["en"], e)
+            prev["next_any"] = next_any
+            prev["next_text"] = next_text
+            if explicit_end is not None:
+                prev["explicit_end"] = explicit_end
+            stats["merged_duplicates"] += 1
+            continue
+        events.append(
+            {
+                "start": start,
+                "zh": z,
+                "en": e,
+                "next_any": next_any,
+                "next_text": next_text,
+                "explicit_end": explicit_end,
+            }
+        )
+
+    # Timing: each cue stays up until the next displayed cue, so a sentence that is
+    # still being spoken is not cut off by a reading-speed cap. Only when the gap to
+    # the next cue is long (a pause, or the end of the video) is the cue capped, at
+    # --max-sub-seconds if given, else BI_SILENCE_CAP_S (never below its reading time).
+    hold_max = BI_HOLD_MAX_S
+    silence_cap = max_seconds if max_seconds is not None else BI_SILENCE_CAP_S
+    for k, ev in enumerate(events):
+        start = ev["start"]
+        limit = ev["next_text"]
+        read = max(estimate_display_seconds(ev["zh"]), estimate_display_seconds(ev["en"]), SUB_MIN_S)
+        if ev["explicit_end"] is not None and ev["explicit_end"] > start:
+            end = ev["explicit_end"]
+        elif limit > start and limit - start <= hold_max:
+            end = limit
+        else:
+            end = start + max(read, silence_cap)
+            if limit > start:
+                end = min(end, limit)
+        if limit > start:
+            end = min(end, limit)
+        if end - start < BI_MIN_SHOW_S and limit - start > end - start:
+            end = min(limit, start + BI_MIN_SHOW_S)
+            stats["extended_short"] += 1
+        if end <= start:
+            end = start + 0.5
+        if video_dur > start:
+            end = min(end, video_dur)
+        ev["end"] = end
+    stats["shown"] = len(events)
+    return events, stats
+
+
+def _disp_width(ch: str) -> float:
+    return 1.0 if ord(ch) > 0x2E80 else 0.55
+
+
+ZH_BREAK_AFTER = "，。！？；：、,.;:!?）)》」』…"
+
+
+def wrap_zh(text: str, width: float = BI_ZH_WRAP) -> list[str]:
+    text = text.strip()
+    if sum(_disp_width(c) for c in text) <= width:
+        return [text] if text else []
+    lines: list[str] = []
+    rest = text
+    while sum(_disp_width(c) for c in rest) > width:
+        acc = 0.0
+        cut = 0
+        for idx, ch in enumerate(rest):
+            acc += _disp_width(ch)
+            if acc > width:
+                break
+            cut = idx + 1
+        # prefer a break after punctuation in the second half of the line
+        best = 0
+        for idx in range(cut):
+            if rest[idx] in ZH_BREAK_AFTER and idx + 1 >= cut * 0.5:
+                best = idx + 1
+        if best:
+            cut = best
+        # balance: if this is the only break needed, split near the middle at punctuation
+        if sum(_disp_width(c) for c in rest) <= 2 * width:
+            total = sum(_disp_width(c) for c in rest)
+            acc = 0.0
+            mid_best = 0
+            for idx, ch in enumerate(rest):
+                acc += _disp_width(ch)
+                if ch in ZH_BREAK_AFTER and total * 0.3 <= acc <= width:
+                    mid_best = idx + 1
+            if mid_best:
+                cut = mid_best
+        cut = max(1, cut)
+        lines.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    if rest:
+        lines.append(rest)
+    # Never leave closing punctuation or a single character alone on a line.
+    fixed: list[str] = []
+    for ln in lines:
+        if fixed and (ln[0] in ZH_BREAK_AFTER or len(ln) <= 1 or (len(ln) <= 2 and ln[-1] in ZH_BREAK_AFTER)):
+            fixed[-1] += ln
+        else:
+            fixed.append(ln)
+    if len(fixed) >= 2 and len(fixed[0]) <= 1:
+        fixed[1] = fixed[0] + fixed[1]
+        fixed.pop(0)
+    return fixed
+
+
+def wrap_en(text: str, width: int = BI_EN_WRAP) -> list[str]:
+    import textwrap
+
+    text = " ".join(text.split())
+    if not text:
+        return []
+    return textwrap.wrap(text, width=width, break_long_words=False, break_on_hyphens=False) or [text]
+
+
+def _srt_time(seconds: float) -> str:
+    return tr.format_timestamp_ms(seconds)
+
+
+def _zh_units(text: str) -> list[str]:
+    """Split Chinese into units: punctuation-terminated pieces, further split at spaces."""
+    units: list[str] = []
+    cur = ""
+    for ch in text:
+        cur += ch
+        if ch in ZH_BREAK_AFTER or ch == " ":
+            units.append(cur)
+            cur = ""
+    if cur:
+        units.append(cur)
+    # very long unit without punctuation: split into halves repeatedly
+    out: list[str] = []
+    for u in units:
+        while sum(_disp_width(c) for c in u) > BI_ZH_WRAP * BI_MAX_LINES:
+            k = len(u) // 2
+            out.append(u[:k])
+            u = u[k:]
+        out.append(u)
+    return [u for u in out if u]
+
+
+def _en_units(text: str) -> list[str]:
+    import re as _re
+    parts = _re.split(r"(?<=[,.;:!?])\s+", " ".join(text.split()))
+    out: list[str] = []
+    for u in parts:
+        while len(u) > BI_EN_WRAP * BI_MAX_LINES and " " in u:
+            words = u.split(" ")
+            k = len(words) // 2
+            out.append(" ".join(words[:k]) + " ")
+            u = " ".join(words[k:])
+        out.append(u + ("" if u.endswith(" ") else " "))
+    return [u for u in out if u.strip()]
+
+
+def _group_units(units: list[str], n: int, weight) -> list[str]:
+    """Group consecutive units into n chunks of roughly equal weight."""
+    if n <= 1 or len(units) <= 1:
+        return ["".join(units)]
+    n = min(n, len(units))
+    total = sum(weight(u) for u in units)
+    chunks: list[str] = []
+    cur: list[str] = []
+    acc = 0.0
+    for i, u in enumerate(units):
+        cur.append(u)
+        acc += weight(u)
+        remaining_units = len(units) - i - 1
+        chunks_left = n - len(chunks) - 1
+        if chunks_left > 0 and (acc >= total * (len(chunks) + 1) / n or remaining_units <= chunks_left):
+            chunks.append("".join(cur))
+            cur = []
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
+
+def bi_split_long(events: list[dict]) -> tuple[list[dict], int]:
+    """Split cues that need more than BI_MAX_LINES lines in either language into
+    sequential chunks, splitting Chinese and English together and sharing the
+    cue's time in proportion to text length. Wording is not changed."""
+    import math
+
+    out: list[dict] = []
+    split_count = 0
+    for ev in events:
+        zl = wrap_zh(ev["zh"])
+        el = wrap_en(ev["en"])
+        n = max(math.ceil(len(zl) / BI_MAX_LINES), math.ceil(len(el) / BI_MAX_LINES), 1)
+        dur = ev["end"] - ev["start"]
+        if n > 1:
+            n = min(n, max(1, int(dur // BI_CHUNK_MIN_S)))
+        if n <= 1:
+            out.append(ev)
+            continue
+        zu = _zh_units(ev["zh"]) if ev["zh"] else []
+        eu = _en_units(ev["en"]) if ev["en"] else []
+        # both languages need enough units to split into n pieces
+        if ev["zh"] and ev["en"]:
+            n = min(n, len(zu), len(eu))
+        elif ev["zh"]:
+            n = min(n, len(zu))
+        else:
+            n = min(n, len(eu))
+        if n <= 1:
+            out.append(ev)
+            continue
+        zc = [c.strip() for c in _group_units(zu, n, lambda u: sum(_disp_width(c) for c in u))] if zu else [""] * n
+        ec = [c.strip() for c in _group_units(eu, n, lambda u: float(len(u)))] if eu else [""] * n
+        if len(zc) != len(ec):
+            out.append(ev)
+            continue
+        weights = [max(1.0, sum(_disp_width(c) for c in z) + 0.5 * len(e)) for z, e in zip(zc, ec)]
+        tot = sum(weights)
+        t = ev["start"]
+        for i, (z, e, w) in enumerate(zip(zc, ec, weights)):
+            piece = dict(ev)
+            piece["zh"], piece["en"] = z, e
+            piece["start"] = t
+            t = ev["end"] if i == len(zc) - 1 else t + dur * w / tot
+            piece["end"] = t
+            out.append(piece)
+        split_count += 1
+    return out, split_count
+
+
+def bi_write_srts(events: list[dict], base: Path) -> list[Path]:
+    paths = {
+        "zh": base.with_name(base.name + ".zh.srt"),
+        "en": base.with_name(base.name + ".en.srt"),
+        "bilingual": base.with_name(base.name + ".bilingual.srt"),
+    }
+    blocks: dict[str, list[str]] = {"zh": [], "en": [], "bilingual": []}
+    counters = {"zh": 0, "en": 0, "bilingual": 0}
+    for ev in events:
+        zl = wrap_zh(ev["zh"])
+        el = wrap_en(ev["en"])
+        timing = f"{_srt_time(ev['start'])} --> {_srt_time(ev['end'])}"
+        for key, lines in (("zh", zl), ("en", el), ("bilingual", zl + el)):
+            if not lines:
+                continue
+            counters[key] += 1
+            blocks[key].append(f"{counters[key]}\n{timing}\n" + "\n".join(lines) + "\n")
+    for key, path in paths.items():
+        path.write_text("\n".join(blocks[key]) + "\n", encoding="utf-8")
+    return [paths["zh"], paths["en"], paths["bilingual"]]
+
+
+def _ass_time(seconds: float) -> str:
+    cs_total = max(0, int(round(seconds * 100)))
+    s, cs = divmod(cs_total, 100)
+    h, rem = divmod(s, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:d}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def _ass_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+
+
+def bi_pick_font(requested: str | None) -> str:
+    if requested:
+        return requested
+    for name, path in ASS_FONT_CANDIDATES:
+        if path is None:
+            try:
+                res = subprocess.run(["fc-list", name, "file"], capture_output=True, text=True, timeout=20)
+                if res.returncode == 0 and res.stdout.strip():
+                    return name
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            # PingFang is an on-demand system font; check the asset folders too.
+            assets = Path("/System/Library/AssetsV2")
+            if name == "PingFang SC" and assets.is_dir() and any(assets.glob("*/**/PingFang.ttc")):
+                return name
+        elif Path(path).exists():
+            return name
+    return "Hiragino Sans GB"
+
+
+def bi_write_ass(
+    events: list[dict],
+    path: Path,
+    width: int,
+    height: int,
+    font: str,
+    zh_size: int,
+    en_size: int,
+    box: bool,
+    margin_v_1080: int = 36,
+    align: int = 2,
+) -> None:
+    scale = height / 1080.0
+    zh_size = int(round(zh_size * scale))
+    en_size = int(round(en_size * scale))
+    outline = max(2.0, 3.2 * scale)
+    margin_v = int(round(margin_v_1080 * scale))
+    margin_lr = int(round(width * 0.06))  # text area ~88% of frame width
+    if box:
+        border_style = 3
+        # libass draws the BorderStyle=3 box in OutlineColour; &HA0 alpha ~ 37% transparent black.
+        back = "&H30000000"  # dark box, ~81% opaque
+        outline_colour = "&H30000000"
+        outline = max(4.0, 12 * scale)
+    else:
+        border_style = 1
+        back = "&H80000000"
+        outline_colour = "&H00000000"
+        outline = max(2.5, 4.0 * scale)
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {width}
+PlayResY: {height}
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Bi,{font},{zh_size},&H00FFFFFF,&H000000FF,{outline_colour},{back},0,0,0,0,100,100,0,0,{border_style},{outline:.1f},0,{align},{margin_lr},{margin_lr},{margin_v},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    lines = [header]
+    for ev in events:
+        zl = [_ass_escape(x) for x in wrap_zh(ev["zh"])]
+        el = [_ass_escape(x) for x in wrap_en(ev["en"])]
+        parts = []
+        if zl:
+            parts.append("\\N".join(zl))
+        if el:
+            parts.append(f"{{\\fs{en_size}}}" + "\\N".join(el))
+        text = "\\N".join(parts)
+        lines.append(f"Dialogue: 0,{_ass_time(ev['start'])},{_ass_time(ev['end'])},Bi,,0,0,0,,{text}\n")
+    path.write_text("".join(lines), encoding="utf-8")
+
+
+def bi_probe_video(video: Path) -> tuple[int, int, float]:
+    res = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=width,height:stream_side_data=rotation", "-of", "json", str(video)],
+        capture_output=True, text=True,
+    )
+    import json
+
+    try:
+        st = json.loads(res.stdout)["streams"][0]
+        w, h = int(st["width"]), int(st["height"])
+    except Exception:
+        tr.die(f"Could not read video size of {video}")
+    return w, h, probe_duration(video)
+
+
+def bi_check_libass() -> None:
+    res = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True)
+    if not re.search(r"\bass\b", res.stdout):
+        tr.die("This ffmpeg has no libass 'ass' filter, so subtitles cannot be burned in. Install ffmpeg with libass (brew install ffmpeg).")
+
+
+def bi_source_video_bitrate(video: Path) -> int:
+    for entries in ("stream=bit_rate", "format=bit_rate"):
+        cmd = ["ffprobe", "-v", "error"]
+        if entries.startswith("stream"):
+            cmd += ["-select_streams", "v:0"]
+        cmd += ["-show_entries", entries, "-of", "default=nw=1:nk=1", str(video)]
+        res = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        try:
+            value = int(res.stdout.strip().splitlines()[0])
+            if value > 0:
+                return value
+        except (ValueError, IndexError):
+            continue
+    return 0
+
+
+def bi_free_bytes(path: Path) -> int:
+    usage = shutil.disk_usage(path)
+    return usage.free
+
+
+def run_bilingual(args: argparse.Namespace) -> int:
+    video = args.video.expanduser().resolve()
+    zh_path = args.zh.expanduser().resolve()
+    en_path = args.en.expanduser().resolve()
+    if not video.is_file():
+        tr.die(f"Video not found: {video}")
+    for p, label in ((zh_path, "Chinese"), (en_path, "English")):
+        if not p.is_file():
+            tr.die(f"{label} transcript not found: {p}")
+    if args.replace_voice:
+        tr.die("Bilingual mode (--zh/--en) keeps the original audio; do not combine it with -v.")
+    tr.which_or_die("ffmpeg", "Install it with: brew install ffmpeg")
+    tr.which_or_die("ffprobe", "Install it with: brew install ffmpeg")
+    bi_check_libass()
+
+    outfile = (
+        args.output.expanduser().resolve()
+        if args.output
+        else video.with_name(f"{video.stem}{BI_SUFFIX}{video.suffix}")
+    )
+    if outfile == video:
+        tr.die("Output path is the input video; refusing to overwrite the original.")
+    base = outfile.with_suffix("")
+    sidecars = [base.with_name(base.name + s) for s in (".zh.srt", ".en.srt", ".bilingual.srt")]
+    ass_keep = base.with_name(base.name + ".ass")
+    existing = [p for p in [outfile, *sidecars] if p.exists()]
+    if existing and not args.overwrite:
+        tr.die("Refusing to overwrite existing file(s):\n  " + "\n  ".join(map(str, existing))
+               + "\nMove them away or pass --overwrite.")
+
+    zh = bi_parse(zh_path)
+    en = bi_parse(en_path)
+    bi_check_alignment(zh, en, zh_path, en_path)
+    width, height, video_dur = bi_probe_video(video)
+    events, stats = bi_build_events(zh, en, video_dur, args.max_sub_seconds)
+    if not events:
+        tr.die("No non-blank cues to show.")
+    if events[0]["start"] > video_dur + 0.5:
+        tr.die(f"First cue starts at {events[0]['start']:.1f}s, after the video ends ({video_dur:.1f}s).")
+    render_dur = video_dur
+    if args.clip_seconds:
+        render_dur = min(video_dur, args.clip_seconds)
+    late = [ev for ev in events if ev["start"] >= render_dur - 0.05]
+    if late:
+        print(f"  warning: {len(late)} subtitle(s) start after the rendered part ends ({render_dur:.1f}s); dropped", file=sys.stderr)
+        events = [ev for ev in events if ev["start"] < render_dur - 0.05]
+    events, n_split = bi_split_long(events)
+    if n_split:
+        print(f"  {n_split} long cue(s) split into sequential chunks; {len(events)} subtitle blocks", file=sys.stderr)
+    font = bi_pick_font(args.font)
+    print(
+        f"Bilingual subtitles: {stats['total']} cues, {stats['blank']} blank skipped, "
+        f"{stats['merged_duplicates']} same-timestamp cue(s) merged, {stats['shown']} subtitles; "
+        f"{width}x{height}, {video_dur:.1f}s, font {font}",
+        file=sys.stderr,
+    )
+
+    need = int(video.stat().st_size * 1.6) + 200_000_000
+    free = bi_free_bytes(outfile.parent)
+    if free < need:
+        tr.die(f"Not enough free disk space: {free / 1e9:.1f} GB free, about {need / 1e9:.1f} GB needed.")
+
+    written = bi_write_srts(events, base)
+    for p in written:
+        print(f"Wrote {p}")
+    ass_path = ass_keep
+    align = {"bottom": 2, "bottom-left": 1, "bottom-right": 3, "top": 8}[args.position]
+    bi_write_ass(events, ass_path, width, height, font, args.zh_size, args.en_size,
+                 not args.no_box, args.margin_v, align)
+    if args.srt_only:
+        ass_path.unlink(missing_ok=True)
+        return 0
+
+    partial = outfile.with_name(f".{outfile.stem}.partial{outfile.suffix}")
+    if args.encoder == "auto":
+        encoders = ["h264_videotoolbox", "libx264"] if sys.platform == "darwin" else ["libx264"]
+    else:
+        encoders = [args.encoder]
+    vf = f"ass='{escape_subtitles_path(ass_path)}'"
+    bitrate = args.video_bitrate
+    if bitrate == "auto":
+        src_br = bi_source_video_bitrate(video)
+        # Re-encoding loses a little quality, so aim slightly above the source bitrate.
+        target = int(src_br * 1.15) if src_br else 3_500_000
+        target = min(max(target, 2_500_000), 12_000_000)
+        bitrate = str(target)
+    print(f"  video bitrate: {bitrate}", file=sys.stderr)
+    last_err = ""
+    ok = False
+    try:
+        for enc in encoders:
+            cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-stats", "-y",
+                   "-i", str(video)]
+            if args.clip_seconds:
+                cmd += ["-t", f"{args.clip_seconds:.3f}"]
+            cmd += ["-vf", vf, "-map", "0:v:0", "-map", "0:a?", "-c:v", enc]
+            if enc == "h264_videotoolbox":
+                cmd += ["-b:v", bitrate, "-profile:v", "high", "-allow_sw", "1"]
+            else:
+                cmd += ["-crf", "18", "-preset", "medium"]
+            cmd += ["-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(partial)]
+            print(f"Burning bilingual subtitles with {enc} ...", file=sys.stderr)
+            res = subprocess.run(cmd, stdin=subprocess.DEVNULL)
+            if res.returncode == 0 and partial.exists() and partial.stat().st_size > 0:
+                ok = True
+                break
+            last_err = f"{enc} failed (exit {res.returncode})"
+            print(f"  {last_err}", file=sys.stderr)
+            partial.unlink(missing_ok=True)
+        if not ok:
+            tr.die(f"ffmpeg subtitle burn-in failed: {last_err}")
+        partial.replace(outfile)
+    finally:
+        partial.unlink(missing_ok=True)
+    print(f"Wrote {ass_path}")
+    print(f"Wrote {outfile}")
+    return 0
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Burn subtitles into infile-sub.mp4; with -v also replace audio (infile-sub_ch/_en.mp4)."
@@ -458,8 +1112,34 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "transcript",
         type=Path,
-        help="Timestamped transcript (infile_trans.txt or infile_trans-en.txt)",
+        nargs="?",
+        default=None,
+        help="Timestamped transcript (infile_trans.txt or infile_trans-en.txt). Omit it in bilingual mode.",
     )
+    parser.add_argument("--zh", type=Path, default=None,
+                        help="Bilingual mode: Chinese transcript ([HH:MM:SS] cues). Use with --en.")
+    parser.add_argument("--en", type=Path, default=None,
+                        help="Bilingual mode: English transcript with the same cues as --zh.")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Bilingual mode: allow replacing an existing output MP4/SRT (never the input).")
+    parser.add_argument("--srt-only", action="store_true",
+                        help="Bilingual mode: write the .srt sidecars only, do not render video.")
+    parser.add_argument("--encoder", default="auto", choices=["auto", "h264_videotoolbox", "libx264"],
+                        help="Bilingual mode: video encoder (auto: h264_videotoolbox on macOS, else libx264).")
+    parser.add_argument("--video-bitrate", default="auto",
+                        help="Bilingual mode: h264_videotoolbox bitrate, e.g. 4M (default auto: 1.15x the source video bitrate).")
+    parser.add_argument("--font", default=None,
+                        help="Bilingual mode: subtitle font (default: PingFang SC, else Hiragino Sans GB).")
+    parser.add_argument("--zh-size", type=int, default=100, help="Bilingual mode: Chinese font size at 1080p (default 100, large for older viewers).")
+    parser.add_argument("--en-size", type=int, default=80, help="Bilingual mode: English font size at 1080p (default 80).")
+    parser.add_argument("--no-box", action="store_true",
+                        help="Bilingual mode: black outline instead of the default dark box.")
+    parser.add_argument("--margin-v", type=int, default=36,
+                        help="Bilingual mode: distance from the bottom (or top with --position top) edge, in pixels at 1080p (default 36).")
+    parser.add_argument("--position", default="bottom", choices=["bottom", "bottom-left", "bottom-right", "top"],
+                        help="Bilingual mode: subtitle placement (default bottom, centered).")
+    parser.add_argument("--clip-seconds", type=float, default=None,
+                        help="Bilingual mode: render only the first N seconds (for a quick test).")
     parser.add_argument(
         "-v",
         action="store_true",
@@ -487,14 +1167,25 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--max-sub-seconds",
         type=float,
-        default=SUB_MAX_S,
-        help=f"Longest time one subtitle stays on screen (default {SUB_MAX_S:g}s).",
+        default=None,
+        help=f"Longest time one subtitle stays on screen (default {SUB_MAX_S:g}s; bilingual mode: "
+             f"only limits cues before a pause longer than {BI_HOLD_MAX_S:g}s, default {BI_SILENCE_CAP_S:g}s).",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    if args.max_sub_seconds is None and not (args.zh or args.en):
+        args.max_sub_seconds = SUB_MAX_S
+    if args.zh or args.en:
+        if not (args.zh and args.en):
+            tr.die("Bilingual mode needs both --zh CHINESE.txt and --en ENGLISH.txt")
+        if args.transcript is not None:
+            tr.die("Bilingual mode takes --zh/--en; do not also pass a positional transcript.")
+        return run_bilingual(args)
+    if args.transcript is None:
+        tr.die("Missing transcript. Usage: gen-sub.py VIDEO TRANSCRIPT, or gen-sub.py VIDEO --zh ZH.txt --en EN.txt")
     video = args.video.expanduser().resolve()
     transcript_path = args.transcript.expanduser().resolve()
     if not video.is_file():

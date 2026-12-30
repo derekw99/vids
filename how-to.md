@@ -1,6 +1,6 @@
 # How to transcribe the Chinese painting lectures
 
-This is the setup and batch-transcription guide for this Mac. Translation (`trans-to-eng.py`) and subtitle / English-video work (`gen-sub.py`) are a separate step, covered next week.
+This is the setup and batch-transcription guide for this Mac. Translation (`trans-to-eng.py`) is a separate step. Burning Chinese + English subtitles into a new MP4 is covered in section 7.
 
 Run the scripts from this repo: `~/Documents/vids`. On this machine `python3` is already the conda `pyscf` env (Python 3.11). If a new terminal does not have that, run `conda activate pyscf` first (`.zshrc` already tries to activate it).
 
@@ -176,6 +176,16 @@ On a recent scan of the lecture tree there were on the order of 200 dated folder
 
 Memory use was about 5 GB per run. A batch of ~60 lectures is on the order of 8–12 hours, so use `nohup`. Whisper `base` is much slower and is not recommended for the full library; `large-v3-turbo` was several hours per lecture in tests.
 
+### Shared terms file (common-terms.md)
+
+The lecture root has one shared file, `common-terms.md`, in the same format as each lecture's `.md` (`Language` / `Topic` / `common words` / `Hotwords`). `transcript.py` merges it with the lecture's own `.md`:
+
+- The lecture's `Language`, `Topic` and `Accent` win; the shared values are used only where the lecture `.md` does not set them.
+- Keywords, common words and hotwords are combined, with the lecture's terms first and no duplicates.
+- `Hotwords:` are only hints for Paraformer. They are never used to rewrite the transcript.
+
+Use `--common-md PATH` to point to a different shared file. Without a shared file, behavior is unchanged. New lecture `.md` files no longer repeat the common words; add lecture-specific `Keywords` there.
+
 ## 5. Checking results
 
 Open `{stem}_trans.txt` and skim for terms the model often misses. Errors seen in the test lectures include:
@@ -205,11 +215,75 @@ If a name or technical term is wrong, add it to `Keywords:` (or `common words:`)
 
 **`ffmpeg` / `ffprobe` not found.** `brew install ffmpeg`.
 
-## 7. Next week: translation and subtitles
+## 7. Bilingual subtitles (Chinese + English) burned into a new MP4
 
-Leave this until the Chinese transcripts have been checked.
+This is the standard subtitle step. Only the dual-subtitle version is published to YouTube.
 
-- `trans-to-eng.py infile_trans.txt` writes `infile_trans-en.txt`, keeping the `[HH:MM:SS]` timings. Keywords from the sidecar `.md` are kept as `English (中文)`.
-- `gen-sub.py infile.mp4 infile_trans.txt` burns Chinese subtitles (`infile-sub.mp4`). `gen-sub.py -v` can also replace the audio with macOS `say` TTS (`infile-sub_ch.mp4` or `infile-sub_en.mp4`).
+Inputs, all in the lecture folder:
 
-A how-to for that pass will be added when we do it.
+- the production video `STEM.mp4`
+- a checked Chinese transcript, for example `STEM_trans-revised.txt`
+- an English translation with **the same `[HH:MM:SS]` cues**, for example `STEM_trans-revised-en-ai.txt`
+
+Both files must have the same number of cues with the same timestamps, in the same order. Cues that are blank in both files (fillers removed during cleanup) are skipped. If the cues do not line up, the script stops and lists the first mismatches; nothing is rendered.
+
+```bash
+cd ~/Documents/vids
+D=~/DropBox/VideoProj/ChinesePaintingLectures-Video/"2026-11-08 松鹤-虚谷风格"
+S="2026-11-08 松鹤-虚谷风格"
+python3 gen-sub.py "$D/$S.mp4" --zh "$D/$S"_trans-revised.txt --en "$D/$S"_trans-revised-en-ai.txt < /dev/null
+```
+
+Use the reviewed English file you were given. Do not substitute `trans-to-eng.py` output unless that is the file chosen for publishing.
+
+Outputs, written next to the video (the original MP4 and transcripts are never modified):
+
+| File | What it is |
+| --- | --- |
+| `STEM_sub-zh-en.mp4` | New video with Chinese (top) and English (bottom) burned in, original audio copied unchanged |
+| `STEM_sub-zh-en.zh.srt` | Chinese subtitles |
+| `STEM_sub-zh-en.en.srt` | English subtitles |
+| `STEM_sub-zh-en.bilingual.srt` | Both languages in each cue, for uploading to YouTube as a subtitle track |
+| `STEM_sub-zh-en.ass` | The styled subtitle file used for burn-in (keep or delete) |
+
+The sidecars are deliberately not named `STEM_sub-zh-en.srt`, so players that auto-load a matching `.srt` do not show a second copy over the burned-in subtitles.
+
+If any of those output files already exists, the script stops instead of overwriting it. Move the old files away, or pass `--overwrite` (the input video is still never overwritten). The video is rendered to a hidden partial file and renamed only when ffmpeg succeeds.
+
+Look and timing:
+
+- White PingFang SC text on a dark box (about 81% opaque, so it stays dark on white paper), bottom center. Defaults are large for older students: Chinese size 100 and English size 80 at 1080p. The text area is about 88% of the frame width. Long lines wrap (Chinese about 24 characters, English about 46), preferring breaks after punctuation.
+- A cue that would need more than 2 lines in either language is split into sequential chunks, splitting Chinese and English together at punctuation and sharing the cue's time in proportion to text length. The wording is not changed. On the 松鹤 lecture this split 2 cues.
+- Two cues with the same timestamp are merged into one subtitle, in both languages.
+- Each subtitle stays up until the next one starts, so a sentence that is still being spoken is not cut off. Only before a gap longer than 20 s (a pause, or the end of the video) is it capped, at 12 s by default.
+- Video is re-encoded with `h264_videotoolbox` at 1.15x the source video bitrate (about 3.7x realtime on this Intel i9, so roughly 25-30 minutes for a 1.5-hour lecture). Audio is stream-copied.
+
+Options for reviewing position and size:
+
+```bash
+--zh-size 100         # Chinese font size at 1080p (default 100)
+--en-size 80          # English font size at 1080p (default 80)
+--margin-v 36         # distance from the bottom edge, pixels at 1080p (default 36)
+--position bottom     # bottom | bottom-left | bottom-right | top
+--no-box              # black outline instead of the dark box
+--video-bitrate 4M    # override the automatic bitrate
+--encoder libx264     # software encoder instead of VideoToolbox
+--srt-only            # only write the .srt sidecars
+--clip-seconds 60     # render only the first 60 s, for a quick style check
+-o /path/out.mp4      # different output name
+```
+
+To preview a subtitle late in the lecture without rendering everything, grab single frames from the source with the styled `.ass` (it always covers the whole lecture, even after a `--clip-seconds` run):
+
+```bash
+ffmpeg -nostdin -copyts -ss 00:53:58 -i "$D/$S.mp4" -vf "ass=$D/$S"_sub-zh-en.ass -frames:v 1 preview.jpg
+```
+
+Long runs in the background:
+
+```bash
+nohup python3 gen-sub.py "$D/$S.mp4" --zh "$D/$S"_trans-revised.txt --en "$D/$S"_trans-revised-en-ai.txt < /dev/null > /tmp/gen-sub-zh-en.log 2>&1 &
+tail -f /tmp/gen-sub-zh-en.log
+```
+
+The older single-language modes are unchanged: `gen-sub.py infile.mp4 infile_trans.txt` burns one transcript (`infile-sub.mp4`), and `-v` replaces the audio with macOS `say` TTS. Bilingual mode never uses TTS.

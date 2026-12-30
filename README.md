@@ -137,6 +137,14 @@ python3 gen-sub.py -v infile.mp4 infile_trans-en.txt           # English TTS
 | `gen-sub.py -v` + Chinese transcript | `infile-sub_ch.mp4` | `infile-sub_ch.srt` |
 | `gen-sub.py -v` + English transcript | `infile-sub_en.mp4` | `infile-sub_en.srt` |
 
+#### Bilingual subtitles (Chinese + English, original audio)
+
+```bash
+python3 gen-sub.py "STEM.mp4" --zh "STEM_trans-revised.txt" --en "STEM_trans-revised-en-ai.txt" < /dev/null
+```
+
+Writes `STEM_sub-zh-en.mp4` with Chinese stacked above English (large white text on a dark box; long cues are split into chunks of about 2 lines per language), keeping the original audio, plus `STEM_sub-zh-en.zh.srt`, `.en.srt` and `.bilingual.srt`. The two transcripts must share the same `[HH:MM:SS]` cues; blank cues are skipped, and a mismatch stops the run. Existing outputs are not overwritten unless `--overwrite` is given. Size and position: `--zh-size`, `--en-size`, `--margin-v`, `--position`, `--no-box`. See [how-to.md](how-to.md#7-bilingual-subtitles-chinese--english-burned-into-a-new-mp4).
+
 With `-v`, the voice reads the English half of a keyword; the burned subtitle keeps both (`English (中文)` or `中文 (English)`). Each subtitle stays up for a reading-speed estimate (1.2–7 s, never past the next cue), so lines do not linger through silent painting. Overlong TTS cues are sped up with ffmpeg `atempo`. TTS is macOS `say`.
 
 ## Sample files
