@@ -1090,6 +1090,157 @@ def bi_free_bytes(path: Path) -> int:
     return usage.free
 
 
+# ---------------------------------------------------------------------------
+# Scroll layout (--layout scroll): one Chinese line + one English line.
+# A line that fits stays centered; a longer line starts left-aligned, holds,
+# scrolls left until its end is visible, and holds briefly at the end.
+# ---------------------------------------------------------------------------
+
+SCROLL_ZH_SIZE = 90          # Chinese size at 1080p in scroll layout (default layout stays 100)
+SCROLL_EN_SIZE = 80
+SCROLL_LIBASS_SCALE = 1.4    # libass renders PingFang at Fontsize / 1.4 of the em (calibrated)
+SCROLL_BOTTOM_GAP = 10       # px at 1080p between the box bottom and the frame bottom
+SCROLL_BOX_PAD_X = 18
+SCROLL_BOX_PAD_Y = 8
+SCROLL_LINE_GAP = 4
+SCROLL_HOLD_START_S = 0.8
+SCROLL_HOLD_END_S = 0.6
+SCROLL_AREA_FRAC = 0.88      # text area width as a fraction of the frame
+PINGFANG_TTC = "/System/Library/AssetsV2/com_apple_MobileAsset_Font7/3419f2a427639ad8c8e139149a287865a90fa17e.asset/AssetData/PingFang.ttc"
+
+
+class TextMeasurer:
+    """Advance-width measurement using fontTools when available, else a calibrated estimate."""
+
+    def __init__(self, font_name: str):
+        self.tables = None
+        self.font_name = font_name
+        if font_name == "PingFang SC" and Path(PINGFANG_TTC).exists():
+            try:
+                from fontTools.ttLib import TTCollection
+                f = TTCollection(PINGFANG_TTC).fonts[3]
+                self.tables = (f.getBestCmap(), f["hmtx"], f["head"].unitsPerEm)
+            except Exception:
+                self.tables = None
+
+    def width(self, text: str, size: float) -> float:
+        if self.tables:
+            cmap, hmtx, upem = self.tables
+            total = 0
+            missing = hmtx[".notdef"][0] if ".notdef" in hmtx.metrics else upem
+            for ch in text:
+                g = cmap.get(ord(ch))
+                total += hmtx[g][0] if g else missing
+            return total / upem * size / SCROLL_LIBASS_SCALE
+        # fallback estimate: CJK = size/1.4, Latin ~ 0.52 of that
+        return sum((size if ord(c) > 0x2E80 else size * 0.52) for c in text) / SCROLL_LIBASS_SCALE
+
+
+def scroll_plan(text_w: float, area_w: float, duration: float) -> dict:
+    """Return scroll timing for one line. distance 0 means static."""
+    if text_w <= area_w + 1:
+        return {"scroll": False, "distance": 0.0, "hold_start": 0.0, "scroll_time": 0.0, "speed": 0.0}
+    distance = text_w - area_w
+    hold_start = min(SCROLL_HOLD_START_S, duration * 0.2)
+    hold_end = min(SCROLL_HOLD_END_S, duration * 0.15)
+    scroll_time = max(0.2, duration - hold_start - hold_end)
+    return {"scroll": True, "distance": distance, "hold_start": hold_start,
+            "scroll_time": scroll_time, "speed": distance / scroll_time}
+
+
+def _ass_ms(seconds: float) -> int:
+    return max(0, int(round(seconds * 1000)))
+
+
+def bi_write_ass_scroll(
+    events: list[dict],
+    path: Path,
+    width: int,
+    height: int,
+    font: str,
+    zh_size: int,
+    en_size: int,
+    box: bool,
+) -> dict:
+    scale = height / 1080.0
+    zh_px = zh_size * scale
+    en_px = en_size * scale
+    area_l = width * (1 - SCROLL_AREA_FRAC) / 2
+    area_r = width - area_l
+    area_w = area_r - area_l
+    meas = TextMeasurer(font)
+
+    # Line boxes: libass Fontsize corresponds to (winAscent+winDescent)=1.4 em,
+    # so the rendered line height is about the Fontsize. Use it for placement.
+    zh_h = zh_px
+    en_h = en_px
+    gap = SCROLL_LINE_GAP * scale
+    pad_y = SCROLL_BOX_PAD_Y * scale
+    bottom_gap = SCROLL_BOTTOM_GAP * scale
+    box_bottom = height - bottom_gap
+    box_top = box_bottom - (pad_y * 2 + zh_h + gap + en_h)
+    zh_top = box_top + pad_y
+    en_top = zh_top + zh_h + gap
+    zh_mid = zh_top + zh_h / 2
+    en_mid = en_top + en_h / 2
+    box_l = area_l - SCROLL_BOX_PAD_X * scale
+    box_r = area_r + SCROLL_BOX_PAD_X * scale
+
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {width}
+PlayResY: {height}
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Box,{font},{int(zh_px)},&H30000000,&H30000000,&H30000000,&H30000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+Style: Zh,{font},{int(round(zh_px))},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1
+Style: En,{font},{int(round(en_px))},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    out = [header]
+    stats = {"zh_scroll": 0, "en_scroll": 0, "zh_lines": 0, "en_lines": 0,
+             "zh_speeds": [], "en_speeds": [], "measured": "fontTools" if meas.tables else "estimate"}
+    clip = f"\\clip({area_l:.0f},{box_top - 4:.0f},{area_r:.0f},{box_bottom + 4:.0f})"
+    for ev in events:
+        t0, t1 = ev["start"], ev["end"]
+        dur = max(0.1, t1 - t0)
+        st, et = _ass_time(t0), _ass_time(t1)
+        if box:
+            w_box = box_r - box_l
+            h_box = box_bottom - box_top
+            draw = (f"{{\\an7\\pos({box_l:.0f},{box_top:.0f})\\p1}}"
+                    f"m 0 0 l {w_box:.0f} 0 l {w_box:.0f} {h_box:.0f} l 0 {h_box:.0f}{{\\p0}}")
+            out.append(f"Dialogue: 0,{st},{et},Box,,0,0,0,,{draw}\n")
+        for lang, text, size, mid, style in (
+            ("zh", " ".join(ev["zh"].split()), zh_px, zh_mid, "Zh"),
+            ("en", " ".join(ev["en"].split()), en_px, en_mid, "En"),
+        ):
+            if not text:
+                continue
+            stats[f"{lang}_lines"] += 1
+            tw = meas.width(text, size)
+            plan = scroll_plan(tw, area_w, dur)
+            esc = _ass_escape(text)
+            if not plan["scroll"]:
+                tags = f"{{\\an5\\pos({width / 2:.0f},{mid:.0f}){clip}}}"
+            else:
+                stats[f"{lang}_scroll"] += 1
+                stats[f"{lang}_speeds"].append(plan["speed"])
+                x_start = area_l
+                x_end = area_l - plan["distance"]
+                ms1 = _ass_ms(plan["hold_start"])
+                ms2 = _ass_ms(plan["hold_start"] + plan["scroll_time"])
+                tags = f"{{\\an4\\move({x_start:.0f},{mid:.0f},{x_end:.0f},{mid:.0f},{ms1},{ms2}){clip}}}"
+            out.append(f"Dialogue: 1,{st},{et},{style},,0,0,0,,{tags}{esc}\n")
+    path.write_text("".join(out), encoding="utf-8")
+    return stats
+
+
 def run_bilingual(args: argparse.Namespace) -> int:
     video = args.video.expanduser().resolve()
     zh_path = args.zh.expanduser().resolve()
@@ -1136,7 +1287,15 @@ def run_bilingual(args: argparse.Namespace) -> int:
     if late:
         print(f"  warning: {len(late)} subtitle(s) start after the rendered part ends ({render_dur:.1f}s); dropped", file=sys.stderr)
         events = [ev for ev in events if ev["start"] < render_dur - 0.05]
-    events, n_split = bi_split_long(events)
+    if args.layout != "scroll":
+        if args.zh_size is None:
+            args.zh_size = 100
+        if args.en_size is None:
+            args.en_size = 80
+    if args.layout == "scroll":
+        events, n_split = events, 0  # scroll layout keeps each cue whole
+    else:
+        events, n_split = bi_split_long(events)
     if n_split:
         print(f"  {n_split} long cue(s) split into sequential chunks; {len(events)} subtitle blocks", file=sys.stderr)
     font = bi_pick_font(args.font)
@@ -1157,8 +1316,21 @@ def run_bilingual(args: argparse.Namespace) -> int:
         print(f"Wrote {p}")
     ass_path = ass_keep
     align = {"bottom": 2, "bottom-left": 1, "bottom-right": 3, "top": 8}[args.position]
-    bi_write_ass(events, ass_path, width, height, font, args.zh_size, args.en_size,
-                 not args.no_box, args.margin_v, align)
+    if args.layout == "scroll":
+        zh_size = args.zh_size if args.zh_size is not None else SCROLL_ZH_SIZE
+        en_size = args.en_size if args.en_size is not None else SCROLL_EN_SIZE
+        sstats = bi_write_ass_scroll(events, ass_path, width, height, font, zh_size, en_size, not args.no_box)
+        for lang in ("zh", "en"):
+            sp = sorted(sstats[f"{lang}_speeds"])
+            if sp:
+                med = sp[len(sp) // 2]
+                print(f"  scroll {lang}: {sstats[f'{lang}_scroll']}/{sstats[f'{lang}_lines']} lines scroll; "
+                      f"speed median {med:.0f} px/s, max {sp[-1]:.0f} px/s", file=sys.stderr)
+            else:
+                print(f"  scroll {lang}: no lines need scrolling", file=sys.stderr)
+    else:
+        bi_write_ass(events, ass_path, width, height, font, args.zh_size, args.en_size,
+                     not args.no_box, args.margin_v, align)
     if args.srt_only:
         ass_path.unlink(missing_ok=True)
         return 0
@@ -1235,8 +1407,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="Bilingual mode: h264_videotoolbox bitrate, e.g. 4M (default auto: 1.15x the source video bitrate).")
     parser.add_argument("--font", default=None,
                         help="Bilingual mode: subtitle font (default: PingFang SC, else Hiragino Sans GB).")
-    parser.add_argument("--zh-size", type=int, default=100, help="Bilingual mode: Chinese font size at 1080p (default 100, large for older viewers).")
-    parser.add_argument("--en-size", type=int, default=80, help="Bilingual mode: English font size at 1080p (default 80).")
+    parser.add_argument("--layout", default="stacked", choices=["stacked", "scroll"],
+                        help="Bilingual mode: stacked (default, wrapped lines) or scroll (one line per language, long lines scroll left).")
+    parser.add_argument("--zh-size", type=int, default=None, help="Bilingual mode: Chinese font size at 1080p (default 100; scroll layout default 90).")
+    parser.add_argument("--en-size", type=int, default=None, help="Bilingual mode: English font size at 1080p (default 80).")
     parser.add_argument("--no-box", action="store_true",
                         help="Bilingual mode: black outline instead of the default dark box.")
     parser.add_argument("--margin-v", type=int, default=36,

@@ -287,3 +287,15 @@ tail -f /tmp/gen-sub-zh-en.log
 ```
 
 The older single-language modes are unchanged: `gen-sub.py infile.mp4 infile_trans.txt` burns one transcript (`infile-sub.mp4`), and `-v` replaces the audio with macOS `say` TTS. Bilingual mode never uses TTS.
+
+### Scroll layout (one line per language)
+
+`--layout scroll` shows exactly one Chinese line and one English line, so the subtitles cover less of the painting. Each cue stays whole (no splitting into chunks). A line that fits the text area stays centered and still. A line that is too long starts left-aligned, holds for about 0.8 s, scrolls smoothly left until its end is visible, and holds for about 0.6 s. Each language scrolls on its own, and the text is clipped to the text area. Line widths are measured with the real font (fontTools; falls back to an estimate if fontTools is missing).
+
+Scroll defaults: Chinese 90, English 80 (at 1080p), white text on a dark semi-transparent box whose bottom is about 10 px above the frame bottom, with a tight gap between the two lines. The default stacked layout is unchanged (Chinese 100, English 80).
+
+```bash
+python3 gen-sub.py "LECTURE.mp4" --zh "LECTURE_trans-revised.txt" --en "LECTURE_trans-revised-en-ai.txt" --layout scroll --overwrite
+```
+
+The run prints how many lines scroll and the median and maximum scroll speed.
