@@ -9,6 +9,9 @@ g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 
 assert g.SCROLL_ZH_SIZE == 90 and g.SCROLL_EN_SIZE == 80
+import subprocess, sys
+helptext = subprocess.run([sys.executable, str(Path(g.__file__)), "--help"], capture_output=True, text=True).stdout
+assert "scroll (default" in " ".join(helptext.split()), "scroll layout should be the default"
 assert not g.scroll_plan(1000, 1690, 5)["scroll"]
 p = g.scroll_plan(2600, 1690, 18)
 assert p["scroll"] and abs(p["distance"] - 910) < 1e-6

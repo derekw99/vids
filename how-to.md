@@ -252,8 +252,9 @@ If any of those output files already exists, the script stops instead of overwri
 
 Look and timing:
 
-- White PingFang SC text on a dark box (about 81% opaque, so it stays dark on white paper), bottom center. Defaults are large for older students: Chinese size 100 and English size 80 at 1080p. The text area is about 88% of the frame width. Long lines wrap (Chinese about 24 characters, English about 46), preferring breaks after punctuation.
-- A cue that would need more than 2 lines in either language is split into sequential chunks, splitting Chinese and English together at punctuation and sharing the cue's time in proportion to text length. The wording is not changed. On the 松鹤 lecture this split 2 cues.
+- Default layout (`scroll`): exactly one Chinese line above one English line, so the subtitles cover less of the painting. White PingFang SC text on a dark box (about 81% opaque), placed low: the box bottom is about 10 px above the frame bottom at 1080p, with a tight gap between the lines. Sizes at 1080p: Chinese 90, English 80. The text area is about 88% of the frame width. A line that fits stays centered and still; a line that is too long starts left-aligned, holds about 0.8 s, scrolls smoothly left until its end is visible, and holds about 0.6 s. Each language scrolls on its own, and the text is clipped to the text area. Cues are not split. See "Scroll layout" below.
+- Older layout (`--layout stacked`): wrapped lines, Chinese size 100 and English size 80 at 1080p, bottom center. Long lines wrap (Chinese about 24 characters, English about 46), preferring breaks after punctuation.
+- In the stacked layout, a cue that would need more than 2 lines in either language is split into sequential chunks, splitting Chinese and English together at punctuation and sharing the cue's time in proportion to text length. The wording is not changed. On the 松鹤 lecture this split 2 cues.
 - Two cues with the same timestamp are merged into one subtitle, in both languages.
 - Each subtitle stays up until the next one starts, so a sentence that is still being spoken is not cut off. Only before a gap longer than 20 s (a pause, or the end of the video) is it capped, at 12 s by default.
 - Video is re-encoded with `h264_videotoolbox` at 1.15x the source video bitrate (about 3.7x realtime on this Intel i9, so roughly 25-30 minutes for a 1.5-hour lecture). Audio is stream-copied.
@@ -261,10 +262,11 @@ Look and timing:
 Options for reviewing position and size:
 
 ```bash
---zh-size 100         # Chinese font size at 1080p (default 100)
+--layout stacked      # older wrapped layout instead of the default scroll layout
+--zh-size 90          # Chinese font size at 1080p (default 90 scroll, 100 stacked)
 --en-size 80          # English font size at 1080p (default 80)
---margin-v 36         # distance from the bottom edge, pixels at 1080p (default 36)
---position bottom     # bottom | bottom-left | bottom-right | top
+--margin-v 36         # stacked layout only: distance from the bottom edge, pixels at 1080p (default 36)
+--position bottom     # stacked layout only: bottom | bottom-left | bottom-right | top
 --no-box              # black outline instead of the dark box
 --video-bitrate 4M    # override the automatic bitrate
 --encoder libx264     # software encoder instead of VideoToolbox
@@ -288,14 +290,14 @@ tail -f /tmp/gen-sub-zh-en.log
 
 The older single-language modes are unchanged: `gen-sub.py infile.mp4 infile_trans.txt` burns one transcript (`infile-sub.mp4`), and `-v` replaces the audio with macOS `say` TTS. Bilingual mode never uses TTS.
 
-### Scroll layout (one line per language)
+### Scroll layout (one line per language, the default)
 
-`--layout scroll` shows exactly one Chinese line and one English line, so the subtitles cover less of the painting. Each cue stays whole (no splitting into chunks). A line that fits the text area stays centered and still. A line that is too long starts left-aligned, holds for about 0.8 s, scrolls smoothly left until its end is visible, and holds for about 0.6 s. Each language scrolls on its own, and the text is clipped to the text area. Line widths are measured with the real font (fontTools; falls back to an estimate if fontTools is missing).
+The default `scroll` layout shows exactly one Chinese line and one English line, so the subtitles cover less of the painting. Each cue stays whole (no splitting into chunks). A line that fits the text area stays centered and still. A line that is too long starts left-aligned, holds for about 0.8 s, scrolls smoothly left until its end is visible, and holds for about 0.6 s. Each language scrolls on its own, and the text is clipped to the text area. Line widths are measured with the real font (fontTools; falls back to an estimate if fontTools is missing).
 
-Scroll defaults: Chinese 90, English 80 (at 1080p), white text on a dark semi-transparent box whose bottom is about 10 px above the frame bottom, with a tight gap between the two lines. The default stacked layout is unchanged (Chinese 100, English 80).
+Scroll defaults: Chinese 90, English 80 (at 1080p), white text on a dark semi-transparent box whose bottom is about 10 px above the frame bottom, with a tight gap between the two lines. The stacked layout stays available as `--layout stacked` (Chinese 100, English 80).
 
 ```bash
-python3 gen-sub.py "LECTURE.mp4" --zh "LECTURE_trans-revised.txt" --en "LECTURE_trans-revised-en-ai.txt" --layout scroll --overwrite
+python3 gen-sub.py "LECTURE.mp4" --zh "LECTURE_trans-revised.txt" --en "LECTURE_trans-revised-en-ai.txt" --overwrite
 ```
 
 The run prints how many lines scroll and the median and maximum scroll speed.

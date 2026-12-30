@@ -1096,7 +1096,7 @@ def bi_free_bytes(path: Path) -> int:
 # scrolls left until its end is visible, and holds briefly at the end.
 # ---------------------------------------------------------------------------
 
-SCROLL_ZH_SIZE = 90          # Chinese size at 1080p in scroll layout (default layout stays 100)
+SCROLL_ZH_SIZE = 90          # Chinese size at 1080p in scroll layout (stacked layout uses 100)
 SCROLL_EN_SIZE = 80
 SCROLL_LIBASS_SCALE = 1.4    # libass renders PingFang at Fontsize / 1.4 of the em (calibrated)
 SCROLL_BOTTOM_GAP = 10       # px at 1080p between the box bottom and the frame bottom
@@ -1407,9 +1407,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="Bilingual mode: h264_videotoolbox bitrate, e.g. 4M (default auto: 1.15x the source video bitrate).")
     parser.add_argument("--font", default=None,
                         help="Bilingual mode: subtitle font (default: PingFang SC, else Hiragino Sans GB).")
-    parser.add_argument("--layout", default="stacked", choices=["stacked", "scroll"],
-                        help="Bilingual mode: stacked (default, wrapped lines) or scroll (one line per language, long lines scroll left).")
-    parser.add_argument("--zh-size", type=int, default=None, help="Bilingual mode: Chinese font size at 1080p (default 100; scroll layout default 90).")
+    parser.add_argument("--layout", default="scroll", choices=["stacked", "scroll"],
+                        help="Bilingual mode: scroll (default, one line per language, long lines scroll left) or stacked (wrapped lines, long cues split).")
+    parser.add_argument("--zh-size", type=int, default=None, help="Bilingual mode: Chinese font size at 1080p (default 90 in scroll layout, 100 in stacked layout).")
     parser.add_argument("--en-size", type=int, default=None, help="Bilingual mode: English font size at 1080p (default 80).")
     parser.add_argument("--no-box", action="store_true",
                         help="Bilingual mode: black outline instead of the default dark box.")
