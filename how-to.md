@@ -256,6 +256,9 @@ Look and timing:
 - Older layout (`--layout stacked`): wrapped lines, Chinese size 100 and English size 80 at 1080p, bottom center. Long lines wrap (Chinese about 24 characters, English about 46), preferring breaks after punctuation.
 - In the stacked layout, a cue that would need more than 2 lines in either language is split into sequential chunks, splitting Chinese and English together at punctuation and sharing the cue's time in proportion to text length. The wording is not changed. On the 松鹤 lecture this split 2 cues.
 - Two cues with the same timestamp are merged into one subtitle, in both languages.
+- Blank cues as end markers: if the final subtitle is followed by a blank cue, it ends at that blank cue's time when the blank comes before its normal end (it stays up at least 1 s). A mid-lecture subtitle whose next cue is blank also ends at that blank, but only when the blank is followed by a long gap (more than 20 s until the next subtitle); other mid-lecture cues are unchanged.
+- The final subtitle with no usable trailing blank stays up for a time based on its text length: about 3 s for a short phrase such as 再见。, longer for long text, at most 12 s. This keeps it from covering a closing slideshow.
+- `--end-at HH:MM:SS` (bilingual mode) caps the end of every subtitle at that time and drops subtitles that start later, for example `--end-at 01:01:33` where a closing slideshow starts.
 - Each subtitle stays up until the next one starts, so a sentence that is still being spoken is not cut off. Only before a gap longer than 20 s (a pause, or the end of the video) is it capped, at 12 s by default.
 - Video is re-encoded with `h264_videotoolbox` at 1.15x the source video bitrate (about 3.7x realtime on this Intel i9, so roughly 25-30 minutes for a 1.5-hour lecture). Audio is stream-copied.
 
@@ -272,6 +275,7 @@ Options for reviewing position and size:
 --encoder libx264     # software encoder instead of VideoToolbox
 --srt-only            # only write the .srt sidecars
 --clip-seconds 60     # render only the first 60 s, for a quick style check
+--end-at 01:01:33     # no subtitle after this time (e.g. closing slideshow)
 -o /path/out.mp4      # different output name
 ```
 

@@ -473,6 +473,8 @@ BI_CHUNK_MIN_S = 1.0     # do not split a cue into pieces shorter than this
 BI_HOLD_MAX_S = 20.0     # hold a cue until the next one unless the gap is longer than this
 BI_SILENCE_CAP_S = 12.0  # longest a cue lingers into a gap longer than BI_HOLD_MAX_S
 BI_MIN_SHOW_S = 1.0      # try to keep a cue up at least this long
+BI_FINAL_MIN_S = 3.0     # final cue with no trailing blank: at least this long (short phrase)
+BI_FINAL_MAX_S = 12.0    # final cue with no trailing blank: at most this long
 BI_GAP_S = 0.08          # tiny gap before the next cue when extending a short one
 ASS_FONT_CANDIDATES = [
     ("PingFang SC", None),
@@ -581,9 +583,11 @@ def bi_build_events(
     en: list[tuple[float, float | None, str, int]],
     video_dur: float,
     max_seconds: float | None,
+    end_at: float | None = None,
 ) -> tuple[list[dict], dict]:
     """Pair cues, drop blank ones, merge same-timestamp duplicates, compute end times."""
-    stats = {"total": len(zh), "blank": 0, "merged_duplicates": 0, "extended_short": 0}
+    stats = {"total": len(zh), "blank": 0, "merged_duplicates": 0, "extended_short": 0,
+             "blank_ended": 0, "final_rule": ""}
     events: list[dict] = []
     # Timeline of every cue start (blank included) so a blank cue can end the previous subtitle.
     all_starts = [c[0] for c in zh]
@@ -608,6 +612,7 @@ def bi_build_events(
             prev["en"] = _join_en(prev["en"], e)
             prev["next_any"] = next_any
             prev["next_text"] = next_text
+            prev["idx"] = i
             if explicit_end is not None:
                 prev["explicit_end"] = explicit_end
             stats["merged_duplicates"] += 1
@@ -620,6 +625,7 @@ def bi_build_events(
                 "next_any": next_any,
                 "next_text": next_text,
                 "explicit_end": explicit_end,
+                "idx": i,
             }
         )
 
@@ -651,6 +657,66 @@ def bi_build_events(
         if video_dur > start:
             end = min(end, video_dur)
         ev["end"] = end
+
+    # Blank cues as end markers.
+    # (a) A mid-lecture cue whose next cue is blank, where that blank is followed by a
+    #     long gap (> BI_HOLD_MAX_S until the next shown cue or the video end), ends at
+    #     the blank. Short mid-lecture blanks keep the old behavior.
+    # (b) The final cue ends at the first blank cue after it, if there is one.
+    # In both cases the cue stays up at least BI_MIN_SHOW_S when there is room.
+    def blank_after(ev):
+        j = ev["idx"] + 1
+        if j < n and not zh[j][2] and not en[j][2]:
+            return zh[j][0]
+        return None
+
+    for k, ev in enumerate(events):
+        start = ev["start"]
+        b = blank_after(ev)
+        if b is None or b <= start or ev["explicit_end"] is not None:
+            continue
+        if k < len(events) - 1:
+            gap_after_blank = ev["next_text"] - b
+            if gap_after_blank <= BI_HOLD_MAX_S:
+                continue
+        new_end = max(b, min(start + BI_MIN_SHOW_S, ev["end"]))
+        if new_end < ev["end"]:
+            ev["end"] = new_end
+            stats["blank_ended"] += 1
+            if k == len(events) - 1:
+                stats["final_rule"] = "trailing blank"
+        elif k == len(events) - 1:
+            # Trailing blank is later than the default end: keep the default end for now,
+            # then apply the text-length duration below.
+            stats["final_rule"] = "late trailing blank"
+
+    # (c) Final cue with no trailing blank: duration from text length,
+    #     clamped to [BI_FINAL_MIN_S, BI_FINAL_MAX_S].
+    if events and stats["final_rule"] in ("", "late trailing blank"):
+        ev = events[-1]
+        start = ev["start"]
+        if stats["final_rule"] != "trailing blank" and ev["explicit_end"] is None:
+            read = max(estimate_display_seconds(ev["zh"]), estimate_display_seconds(ev["en"]))
+            dur = min(max(read, BI_FINAL_MIN_S), BI_FINAL_MAX_S)
+            end = start + dur
+            if video_dur > start:
+                end = min(end, video_dur)
+            if end < ev["end"]:
+                ev["end"] = end
+            stats["final_rule"] = "text length"
+        elif not stats["final_rule"]:
+            stats["final_rule"] = "unchanged"
+
+    # (d) --end-at caps every subtitle end; cues starting at or after it are dropped.
+    if end_at is not None:
+        kept = []
+        for ev in events:
+            if ev["start"] >= end_at - 0.05:
+                continue
+            ev["end"] = min(ev["end"], end_at)
+            kept.append(ev)
+        stats["end_at_dropped"] = len(events) - len(kept)
+        events = kept
     stats["shown"] = len(events)
     return events, stats
 
@@ -1275,7 +1341,7 @@ def run_bilingual(args: argparse.Namespace) -> int:
     en = bi_parse(en_path)
     bi_check_alignment(zh, en, zh_path, en_path)
     width, height, video_dur = bi_probe_video(video)
-    events, stats = bi_build_events(zh, en, video_dur, args.max_sub_seconds)
+    events, stats = bi_build_events(zh, en, video_dur, args.max_sub_seconds, getattr(args, "end_at_s", None))
     if not events:
         tr.die("No non-blank cues to show.")
     if events[0]["start"] > video_dur + 0.5:
@@ -1450,6 +1516,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help=f"Longest time one subtitle stays on screen (default {SUB_MAX_S:g}s; bilingual mode: "
              f"only limits cues before a pause longer than {BI_HOLD_MAX_S:g}s, default {BI_SILENCE_CAP_S:g}s).",
     )
+    parser.add_argument(
+        "--end-at",
+        default=None,
+        metavar="HH:MM:SS",
+        help="Bilingual mode: no subtitle is shown after this time (e.g. where a closing slideshow starts).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1457,6 +1529,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
     if args.max_sub_seconds is None and not (args.zh or args.en):
         args.max_sub_seconds = SUB_MAX_S
+    args.end_at_s = None
+    if args.end_at is not None:
+        if not (args.zh or args.en):
+            tr.die("--end-at is only supported in bilingual mode (--zh/--en).")
+        m = re.fullmatch(r"(?:(\d+):)?(\d{1,2}):(\d{2}(?:\.\d+)?)", args.end_at.strip())
+        if not m:
+            tr.die(f"Bad --end-at value {args.end_at!r}; use HH:MM:SS or MM:SS.")
+        args.end_at_s = int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
     if args.zh or args.en:
         if not (args.zh and args.en):
             tr.die("Bilingual mode needs both --zh CHINESE.txt and --en ENGLISH.txt")
