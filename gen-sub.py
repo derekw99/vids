@@ -475,7 +475,6 @@ BI_SILENCE_CAP_S = 12.0  # longest a cue lingers into a gap longer than BI_HOLD_
 BI_MIN_SHOW_S = 1.0      # try to keep a cue up at least this long
 BI_FINAL_MIN_S = 3.0     # final cue with no trailing blank: at least this long (short phrase)
 BI_FINAL_MAX_S = 12.0    # final cue with no trailing blank: at most this long
-BI_FINAL_END_MIN_S = 1.5  # explicit final end: keep the final cue at least this long
 BI_FINAL_ENDS_FILE = Path.home() / ".vid-render-queue" / "final-ends.tsv"
 BI_GAP_S = 0.08          # tiny gap before the next cue when extending a short one
 ASS_FONT_CANDIDATES = [
@@ -578,6 +577,49 @@ def _join_en(a: str, b: str) -> str:
     if not b:
         return a
     return a + " " + b
+
+
+def bi_floor_centisecond(seconds: float) -> float:
+    """Latest ASS/SRT centisecond at or before seconds (never rounds past a cut)."""
+    return math.floor(seconds * 100.0 + 1e-6) / 100.0
+
+
+def bi_apply_hard_cap(events: list[dict], cap: float) -> tuple[list[dict], int]:
+    """End every subtitle by cap. Keep late cues by folding them into the previous cue.
+
+    If there is no previous cue, show the late cue for up to 0.1 s immediately
+    before the cap. The cap is rounded down to a centisecond, the precision of ASS.
+    """
+    limit = bi_floor_centisecond(cap)
+    limit_cs = int(round(limit * 100))
+    out: list[dict] = []
+    folded = 0
+    if limit_cs <= 0:
+        tr.die("The subtitle end cap must be at least 0.01 s after the start of the video.")
+
+    def tiny_start() -> float:
+        return max(0, limit_cs - 10) / 100.0
+
+    for ev in events:
+        ev["end"] = min(ev["end"], limit)
+        start_cs = int(round(ev["start"] * 100))
+        if ev["start"] >= limit or start_cs >= limit_cs:
+            if out:
+                prev = out[-1]
+                prev["zh"] = _join_zh(prev["zh"], ev["zh"])
+                prev["en"] = _join_en(prev["en"], ev["en"])
+                prev["end"] = limit
+                prev["hard_cap"] = limit
+                folded += 1
+                continue
+            ev["start"] = tiny_start()
+            ev["end"] = limit
+        else:
+            if ev["end"] <= ev["start"] or int(round(ev["end"] * 100)) <= start_cs:
+                ev["end"] = limit
+        ev["hard_cap"] = limit
+        out.append(ev)
+    return out, folded
 
 
 def bi_build_events(
@@ -710,29 +752,29 @@ def bi_build_events(
         elif not stats["final_rule"]:
             stats["final_rule"] = "unchanged"
 
-    # (d) --end-at caps every subtitle end; cues starting at or after it are dropped.
+    # (d) --end-at caps every subtitle end; later cues are preserved below.
     if end_at is not None:
-        kept = []
         for ev in events:
-            if ev["start"] >= end_at - 0.05:
-                continue
             ev["end"] = min(ev["end"], end_at)
-            kept.append(ev)
-        stats["end_at_dropped"] = len(events) - len(kept)
-        events = kept
+        stats["end_at_dropped"] = 0
     # (e) Explicit final end (scene cut to the closing slideshow): the final cue ends
     #     exactly there, overriding the trailing-blank and text-length rules, at most
-    #     BI_FINAL_MAX_S after its start, but at least BI_FINAL_END_MIN_S after its start.
-    #     No cue is dropped.
+    #     BI_FINAL_MAX_S after its start. The cut is a hard cap with no minimum duration.
     if final_end is not None and events:
         ev = events[-1]
         start = ev["start"]
         end = min(final_end, start + BI_FINAL_MAX_S)
-        end = max(end, start + BI_FINAL_END_MIN_S)
         if video_dur > start:
-            end = min(end, max(video_dur, start + BI_FINAL_END_MIN_S))
+            end = min(end, video_dur)
         ev["end"] = end
         stats["final_rule"] = f"explicit final end {final_end:.3f}s"
+    caps = [c for c in (end_at, final_end) if c is not None]
+    if caps and events:
+        events, folded = bi_apply_hard_cap(events, min(caps))
+        if folded:
+            stats["cap_folded"] = folded
+            print(f"  warning: {folded} subtitle(s) starting at or after the end cap folded into the previous subtitle",
+                  file=sys.stderr)
     stats["shown"] = len(events)
     return events, stats
 
@@ -903,8 +945,7 @@ def bi_slideshow_from_picture(video: Path, video_dur: float, last_start: float, 
 def bi_detect_slideshow(video: Path, video_dur: float, last_start: float) -> tuple[float | None, str]:
     t, why = bi_slideshow_from_mlt(video, video_dur)
     if t is not None:
-        if t < last_start - 0.05:
-            return None, f"{why}: slideshow starts at {t:.3f}s, before the final cue {last_start:.3f}s"
+        # The .mlt cut remains a hard cap even if some cues start after it.
         return t, why
     t2, why2 = bi_slideshow_from_picture(video, video_dur, last_start)
     if t2 is not None:
@@ -1606,7 +1647,8 @@ def run_bilingual(args: argparse.Namespace) -> int:
     render_dur = video_dur
     if args.clip_seconds:
         render_dur = min(video_dur, args.clip_seconds)
-    late = [ev for ev in events if ev["start"] >= render_dur - 0.05]
+    late = [ev for ev in events if ev["start"] >= render_dur - 0.05
+            and not ("hard_cap" in ev and not args.clip_seconds and ev["end"] <= video_dur + 0.5)]
     if late:
         print(f"  warning: {len(late)} subtitle(s) start after the rendered part ends ({render_dur:.1f}s); dropped", file=sys.stderr)
         events = [ev for ev in events if ev["start"] < render_dur - 0.05]

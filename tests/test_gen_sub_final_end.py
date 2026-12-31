@@ -39,9 +39,9 @@ check(abs(ev[-1]["end"] - 3942.2) < 1e-6, f"explicit end: {ev[-1]}")
 ev, st = build([(7319, "那好，我们就到这。"), (7320, ""), (7340, "")], 7322.36)
 check(abs(ev[-1]["end"] - 7322.36) < 1e-6, f"override trailing blank: {ev[-1]}")
 
-# 3. Cut less than 1.5 s after the start: keep 1.5 s (松梅石: 1.08 s).
+# 3. Cut less than 1.5 s after the start: the cut still wins (松梅石: 1.08 s).
 ev, st = build([(6033, "再见。")], 6034.08)
-check(abs(ev[-1]["end"] - 6034.5) < 1e-6, f"minimum 1.5 s: {ev[-1]}")
+check(abs(ev[-1]["end"] - 6034.08) < 1e-6, f"hard cap under 1.5 s: {ev[-1]}")
 
 # 4. Cut more than 12 s after the start: cap at 12 s.
 ev, st = build([(100, "再见。")], 120.0)

@@ -68,10 +68,11 @@ check(abs(ev[0]["end"] - 18.0) < 0.01, f"mid blank before short gap unchanged: {
 ev, st = build([(10, "第一句。"), (15, "第二句。"), (19, "第三句。")])
 check(abs(ev[0]["end"] - 15.0) < 0.01 and abs(ev[1]["end"] - 19.0) < 0.01, f"normal cues: {ev}")
 
-# 9. --end-at caps ends and drops later cues.
+# 9. --end-at caps ends and folds later cues into the previous cue.
 ev, st = build([(10, "第一句。"), (15, "第二句。"), (19, "第三句。")], end_at=17.0)
 check(len(ev) == 2 and abs(ev[-1]["end"] - 17.0) < 0.01, f"end-at: {ev}")
-check(st.get("end_at_dropped") == 1, f"end-at dropped: {st}")
+check(ev[-1]["zh"] == "第二句。第三句。", f"end-at lost text: {ev}")
+check(st.get("end_at_dropped") == 0 and st.get("cap_folded") == 1, f"end-at folded: {st}")
 
 # 10. --end-at parsing through the CLI parser.
 args = gs.parse_args(["v.mp4", "--zh", "z.txt", "--en", "e.txt", "--end-at", "01:01:33"])
