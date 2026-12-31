@@ -273,6 +273,8 @@ Options for reviewing position and size:
 --margin-v 36         # stacked layout only: distance from the bottom edge, pixels at 1080p (default 36)
 --position bottom     # stacked layout only: bottom | bottom-left | bottom-right | top
 --no-box              # black outline instead of the dark box
+--style yellow        # no box: soft yellow text with a black outline and subtle shadow
+--style yellow-white  # same, but English in white
 --video-bitrate 4M    # override the automatic bitrate
 --encoder libx264     # software encoder instead of VideoToolbox
 --srt-only            # only write the .srt sidecars
@@ -308,3 +310,7 @@ python3 gen-sub.py "LECTURE.mp4" --zh "LECTURE_trans-revised.txt" --en "LECTURE_
 ```
 
 The run prints how many lines scroll and the median and maximum scroll speed.
+
+### Yellow style without a box (optional)
+
+The default style (`--style box`) is white text on a dark semi-transparent box. `--style yellow` removes the box and uses soft yellow `#FFE14D` for both languages, with a 3.5 px black outline and a subtle 2 px shadow (black at 50% opacity), measured at 1080p. `--style yellow-white` uses the same outline and shadow but makes the English white. Sizes, layout and scrolling are the same as in the default style.

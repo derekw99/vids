@@ -1498,6 +1498,54 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return stats
 
 
+# Opt-in yellow style: no box, soft yellow text, black outline and a subtle shadow.
+BI_YELLOW_ASS = "&H004DE1FF"   # #FFE14D (ASS colours are &HAABBGGRR)
+BI_WHITE_ASS = "&H00FFFFFF"
+BI_YELLOW_OUTLINE = 3.5        # px at 1080p
+BI_YELLOW_SHADOW = 2.0         # px at 1080p
+BI_YELLOW_SHADOW_COLOUR = "&H80000000"  # black, 50% transparent
+
+
+def bi_apply_yellow_style(path: Path, height: int, en_white: bool = False) -> None:
+    """Restyle an existing bilingual ASS file; keep its text, sizes, positions and scrolling."""
+    scale = height / 1080.0
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+        body = line.rstrip("\n")
+        if body.startswith("Style: "):
+            fields = body[len("Style: "):].split(",")
+            # Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour,
+            # Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle,
+            # BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+            if fields[0] in ("Zh", "En", "Bi"):
+                fields[3] = BI_WHITE_ASS if (en_white and fields[0] == "En") else BI_YELLOW_ASS
+                fields[5] = "&H00000000"
+                fields[6] = BI_YELLOW_SHADOW_COLOUR
+                fields[15] = "1"
+                fields[16] = f"{max(1.0, BI_YELLOW_OUTLINE * scale):.1f}"
+                fields[17] = f"{max(1.0, BI_YELLOW_SHADOW * scale):.1f}"
+                body = "Style: " + ",".join(fields)
+        elif body.startswith("Dialogue: "):
+            fields = body.split(",", 9)
+            if fields[3] == "Box":
+                continue
+            text = fields[9]
+            if en_white and fields[3] == "Bi":
+                # Stacked layout: English part is inline after {\fs...}.
+                m = re.search(r"\{\\fs\d+\}", text)
+                if m:
+                    text = text[:m.end()] + "{\\1c&HFFFFFF&}" + text[m.end():]
+            # Expand only the vertical clipping so the outline and shadow are not cut off.
+            def expand(m):
+                x1, y1, x2, y2 = (int(v) for v in m.groups())
+                return f"\\clip({x1},{max(0, y1 - 4)},{x2},{min(height, y2 + 4)})"
+            text = re.sub(r"\\clip\((\d+),(\d+),(\d+),(\d+)\)", expand, text)
+            fields[9] = text
+            body = ",".join(fields)
+        out.append(body + ("\n" if line.endswith("\n") else ""))
+    path.write_text("".join(out), encoding="utf-8")
+
+
 def run_bilingual(args: argparse.Namespace) -> int:
     video = args.video.expanduser().resolve()
     zh_path = args.zh.expanduser().resolve()
@@ -1606,6 +1654,9 @@ def run_bilingual(args: argparse.Namespace) -> int:
     else:
         bi_write_ass(events, ass_path, width, height, font, args.zh_size, args.en_size,
                      not args.no_box, args.margin_v, align)
+    style = getattr(args, "style", "box")
+    if style in ("yellow", "yellow-white"):
+        bi_apply_yellow_style(ass_path, height, en_white=(style == "yellow-white"))
     if args.srt_only:
         ass_path.unlink(missing_ok=True)
         return 0
@@ -1686,6 +1737,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="Bilingual mode: scroll (default, one line per language, long lines scroll left) or stacked (wrapped lines, long cues split).")
     parser.add_argument("--zh-size", type=int, default=None, help="Bilingual mode: Chinese font size at 1080p (default 90 in scroll layout, 100 in stacked layout).")
     parser.add_argument("--en-size", type=int, default=None, help="Bilingual mode: English font size at 1080p (default 80).")
+    parser.add_argument("--style", default="box", choices=["box", "yellow", "yellow-white"],
+                        help="Bilingual mode: box (default, white text on a dark box), yellow (no box, soft yellow #FFE14D text with black outline and shadow), or yellow-white (same, with white English).")
     parser.add_argument("--no-box", action="store_true",
                         help="Bilingual mode: black outline instead of the default dark box.")
     parser.add_argument("--margin-v", type=int, default=36,
