@@ -1498,7 +1498,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return stats
 
 
-# Opt-in yellow style: no box, soft yellow text, black outline and a subtle shadow.
+# Default yellow style: no box, soft yellow text, black outline and a subtle shadow.
 BI_YELLOW_ASS = "&H004DE1FF"   # #FFE14D (ASS colours are &HAABBGGRR)
 BI_WHITE_ASS = "&H00FFFFFF"
 BI_YELLOW_OUTLINE = 3.5        # px at 1080p
@@ -1654,7 +1654,7 @@ def run_bilingual(args: argparse.Namespace) -> int:
     else:
         bi_write_ass(events, ass_path, width, height, font, args.zh_size, args.en_size,
                      not args.no_box, args.margin_v, align)
-    style = getattr(args, "style", "box")
+    style = getattr(args, "style", "yellow")
     if style in ("yellow", "yellow-white"):
         bi_apply_yellow_style(ass_path, height, en_white=(style == "yellow-white"))
     if args.srt_only:
@@ -1737,10 +1737,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="Bilingual mode: scroll (default, one line per language, long lines scroll left) or stacked (wrapped lines, long cues split).")
     parser.add_argument("--zh-size", type=int, default=None, help="Bilingual mode: Chinese font size at 1080p (default 90 in scroll layout, 100 in stacked layout).")
     parser.add_argument("--en-size", type=int, default=None, help="Bilingual mode: English font size at 1080p (default 80).")
-    parser.add_argument("--style", default="box", choices=["box", "yellow", "yellow-white"],
-                        help="Bilingual mode: box (default, white text on a dark box), yellow (no box, soft yellow #FFE14D text with black outline and shadow), or yellow-white (same, with white English).")
+    parser.add_argument("--style", default="yellow", choices=["box", "yellow", "yellow-white"],
+                        help="Bilingual mode: yellow (default, no box, soft yellow #FFE14D text with black outline and shadow), yellow-white (same, with white English), or box (white text on a dark box).")
     parser.add_argument("--no-box", action="store_true",
-                        help="Bilingual mode: black outline instead of the default dark box.")
+                        help="Bilingual mode: with --style box, white text with a black outline instead of the dark box.")
     parser.add_argument("--margin-v", type=int, default=36,
                         help="Bilingual mode: distance from the bottom (or top with --position top) edge, in pixels at 1080p (default 36).")
     parser.add_argument("--position", default="bottom", choices=["bottom", "bottom-left", "bottom-right", "top"],

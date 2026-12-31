@@ -252,7 +252,7 @@ If any of those output files already exists, the script stops instead of overwri
 
 Look and timing:
 
-- Default layout (`scroll`): exactly one Chinese line above one English line, so the subtitles cover less of the painting. White PingFang SC text on a dark box (about 81% opaque), placed low: the box bottom is about 10 px above the frame bottom at 1080p, with a tight gap between the lines. Sizes at 1080p: Chinese 90, English 80. The text area is about 88% of the frame width. A line that fits stays centered and still; a line that is too long starts left-aligned, holds about 0.8 s, scrolls smoothly left until its end is visible, and holds about 0.6 s. Each language scrolls on its own, and the text is clipped to the text area. Cues are not split. See "Scroll layout" below.
+- Default layout (`scroll`): exactly one Chinese line above one English line, so the subtitles cover less of the painting. Soft yellow #FFE14D PingFang SC text for both languages, with a black outline and subtle shadow and no background box, placed low: the bottom is about 10 px above the frame bottom at 1080p, with a tight gap between the lines. Sizes at 1080p: Chinese 90, English 80. The text area is about 88% of the frame width. A line that fits stays centered and still; a line that is too long starts left-aligned, holds about 0.8 s, scrolls smoothly left until its end is visible, and holds about 0.6 s. Each language scrolls on its own, and the text is clipped to the text area. Cues are not split. See "Scroll layout" below.
 - Older layout (`--layout stacked`): wrapped lines, Chinese size 100 and English size 80 at 1080p, bottom center. Long lines wrap (Chinese about 24 characters, English about 46), preferring breaks after punctuation.
 - In the stacked layout, a cue that would need more than 2 lines in either language is split into sequential chunks, splitting Chinese and English together at punctuation and sharing the cue's time in proportion to text length. The wording is not changed. On the 松鹤 lecture this split 2 cues.
 - Two cues with the same timestamp are merged into one subtitle, in both languages.
@@ -272,9 +272,10 @@ Options for reviewing position and size:
 --en-size 80          # English font size at 1080p (default 80)
 --margin-v 36         # stacked layout only: distance from the bottom edge, pixels at 1080p (default 36)
 --position bottom     # stacked layout only: bottom | bottom-left | bottom-right | top
---no-box              # black outline instead of the dark box
---style yellow        # no box: soft yellow text with a black outline and subtle shadow
---style yellow-white  # same, but English in white
+--style yellow        # default, no box: soft yellow text in both languages with a black outline and subtle shadow
+--style box           # white text on a dark semi-transparent box
+--style yellow-white  # no box: yellow Chinese and white English
+--no-box              # with --style box: white text with a black outline instead of the dark box
 --video-bitrate 4M    # override the automatic bitrate
 --encoder libx264     # software encoder instead of VideoToolbox
 --srt-only            # only write the .srt sidecars
@@ -303,7 +304,7 @@ The older single-language modes are unchanged: `gen-sub.py infile.mp4 infile_tra
 
 The default `scroll` layout shows exactly one Chinese line and one English line, so the subtitles cover less of the painting. Each cue stays whole (no splitting into chunks). A line that fits the text area stays centered and still. A line that is too long starts left-aligned, holds for about 0.8 s, scrolls smoothly left until its end is visible, and holds for about 0.6 s. Each language scrolls on its own, and the text is clipped to the text area. Line widths are measured with the real font (fontTools; falls back to an estimate if fontTools is missing).
 
-Scroll defaults: Chinese 90, English 80 (at 1080p), white text on a dark semi-transparent box whose bottom is about 10 px above the frame bottom, with a tight gap between the two lines. The stacked layout stays available as `--layout stacked` (Chinese 100, English 80).
+Scroll defaults: Chinese 90, English 80 (at 1080p), by default soft yellow #FFE14D text in both languages with a black outline and subtle shadow and no background box; the bottom is about 10 px above the frame bottom, with a tight gap between the two lines. The stacked layout stays available as `--layout stacked` (Chinese 100, English 80).
 
 ```bash
 python3 gen-sub.py "LECTURE.mp4" --zh "LECTURE_trans-revised.txt" --en "LECTURE_trans-revised-en-ai.txt" --overwrite
@@ -311,6 +312,6 @@ python3 gen-sub.py "LECTURE.mp4" --zh "LECTURE_trans-revised.txt" --en "LECTURE_
 
 The run prints how many lines scroll and the median and maximum scroll speed.
 
-### Yellow style without a box (optional)
+### Subtitle styles
 
-The default style (`--style box`) is white text on a dark semi-transparent box. `--style yellow` removes the box and uses soft yellow `#FFE14D` for both languages, with a 3.5 px black outline and a subtle 2 px shadow (black at 50% opacity), measured at 1080p. `--style yellow-white` uses the same outline and shadow but makes the English white. Sizes, layout and scrolling are the same as in the default style.
+The default style (`--style yellow`) has no box and uses soft yellow `#FFE14D` for both languages, with a 3.5 px black outline and a subtle 2 px shadow (black at 50% opacity), measured at 1080p. `--style yellow-white` uses the same outline and shadow but makes the English white. The previous style remains available as `--style box`: white text on a dark semi-transparent box (about 81% opaque); `--style box --no-box` gives white text with a black outline. Sizes, layout and scrolling are the same in all styles.

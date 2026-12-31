@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks for the opt-in yellow subtitle style. Run: python3 tests/test_gen_sub_yellow.py"""
+"""Checks for the default yellow subtitle style. Run: python3 tests/test_gen_sub_yellow.py"""
 import importlib.util
 import sys
 import tempfile
@@ -11,7 +11,9 @@ spec = importlib.util.spec_from_file_location("gen_sub", HERE.parent / "gen-sub.
 g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 
-assert g.parse_args(["v.mp4", "--zh", "z", "--en", "e"]).style == "box"
+assert g.parse_args(["v.mp4", "--zh", "z", "--en", "e"]).style == "yellow"
+assert g.parse_args(["v.mp4", "--zh", "z", "--en", "e", "--style", "box"]).style == "box"
+assert g.parse_args(["v.mp4", "--zh", "z", "--en", "e", "--style", "yellow-white"]).style == "yellow-white"
 assert g.parse_args(["v.mp4", "--zh", "z", "--en", "e", "--style", "yellow"]).style == "yellow"
 events = [
     {"start": 1.0, "end": 4.0, "zh": "短句。", "en": "Short line."},
